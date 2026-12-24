@@ -44,6 +44,45 @@ pub fn demo_act(mut m: Model, order: Order) {
     m.hear(News.Done { id: order.id.clone(), why: "" })
 }
 
+priv fn takes_up(kind: hemodock.docker.Kind, name: str, made: str, frees: u64, size: u64, is_used: bool) -> hemodock.docker.Thing {
+    hemodock.docker.Thing { kind, id: name.clone(), name: name.clone(), made: made.clone(), frees, size, is_used, is_unnamed: name.contains("unnamed") }
+}
+
+pub fn demo_disk() -> hemodock.docker.Disk {
+    hemodock.docker.Disk {
+        images: 9_300_000_000, volumes: 2_400_000_000, cache: 6_100_000_000
+        things: [
+            takes_up(.Image, "python:3.12", "2026-03-02", 1_010_000_000, 1_010_000_000, false),
+            takes_up(.Image, "shop/web:2.3", "2026-11-20", 420_000_000, 980_000_000, false),
+            takes_up(.Image, "web (unnamed, 4be1a90c22d7)", "2026-11-18", 390_000_000, 950_000_000, false),
+            takes_up(.Image, "web (unnamed, 91c0d3f5a6e8)", "2026-11-11", 380_000_000, 940_000_000, false),
+            takes_up(.Image, "unnamed image 07aa5be31c94", "2026-10-30", 90_000_000, 610_000_000, false),
+            takes_up(.Image, "postgres:17", "2026-12-01", 440_000_000, 440_000_000, true),
+            takes_up(.Image, "shop/web:2.4", "2026-12-20", 410_000_000, 990_000_000, true),
+            takes_up(.Volume, "old-shop_data", "2025-08-14", 1_300_000_000, 1_300_000_000, false),
+            takes_up(.Volume, "shop_data", "2026-01-09", 1_100_000_000, 1_100_000_000, true),
+            takes_up(.BuildCache, "Build cache", "", 4_700_000_000, 6_100_000_000, false),
+        ]
+    }
+}
+
+/// Does it with the made-up disk, at once.
+pub fn demo_clean(mut m: Model, chore: Chore) {
+    match chore {
+        .Look => m.hear(News.OnDisk(if m.page.has_looked { m.page.disk.clone() } else { demo_disk() })),
+        .Clean(all) => {
+            let disk = m.page.disk.clone()
+            for t in all {
+                disk.things.retain { x => x.id != t.id }
+                match t.kind { .Image => disk.images -= t.frees, .Volume => disk.volumes -= t.frees, .BuildCache => disk.cache -= t.frees }
+            }
+            m.page.disk = move disk
+            m.hear(News.AllDeleted { gone: all.len(), freed: frees(all), refused: [], why: "" })
+            if m.take_chore() is .Some(again) { demo_clean(mut m, again) }
+        },
+    }
+}
+
 /// A log for one of them.
 pub fn demo_log(mut m: Model, job: Job) {
     let what = ["GET /", "GET /products?page=2", "GET /cart", "POST /cart/items", "GET /img/logo.svg", "POST /checkout"]

@@ -1,0 +1,52 @@
+namespace hemodock.docker.disk_tests
+
+priv const IMAGES: str = r#"[
+    {"Id":"sha256:aaaaaaaaaaaaaaaa","RepoTags":["shop/web:2"],"RepoDigests":null,"Labels":null,"Created":1797375807,"Containers":1,"Size":900,"SharedSize":100},
+    {"Id":"sha256:bbbbbbbbbbbbbbbb","RepoTags":["small:1","small:2"],"Created":0,"Containers":0,"Size":500,"SharedSize":400},
+    {"Id":"sha256:cccccccccccccccc","RepoTags":[],"RepoDigests":["postgres@sha256:1234"],"Containers":0,"Size":700,"SharedSize":0},
+    {"Id":"sha256:dddddddddddddddd","RepoTags":["<none>:<none>"],"RepoDigests":["<none>@<none>"],"Labels":{"org.opencontainers.image.title":"Shop"},"Containers":0,"Size":300,"SharedSize":0},
+    {"Id":"sha256:eeeeeeeeeeeeeeee","RepoTags":null,"Containers":-1,"Size":-1,"SharedSize":-1}]"#
+
+priv const VOLUMES: str = r#"[
+    {"Name":"data","CreatedAt":"2026-02-22T10:23:21-06:00","UsageData":{"RefCount":0,"Size":50}},
+    {"Name":"busy","UsageData":{"RefCount":2,"Size":9000}},
+    {"Name":"elsewhere","UsageData":null},
+    {"Name":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","UsageData":{"RefCount":0,"Size":60}}]"#
+
+priv const CACHES: str = r#"[{"ID":"a","InUse":false,"Shared":false,"Size":10},{"ID":"b","InUse":true,"Shared":false,"Size":20},{"ID":"c","InUse":false,"Shared":true,"Size":40}]"#
+
+priv fn old() -> str { "{\"LayersSize\":2000,\"Images\":${IMAGES},\"Containers\":[],\"Volumes\":${VOLUMES},\"BuildCache\":${CACHES}}" }
+
+priv fn new() -> str { "{\"ImageUsage\":{\"TotalSize\":2000,\"Items\":${IMAGES}},\"VolumeUsage\":{\"Items\":${VOLUMES}},\"BuildCacheUsage\":{\"Items\":${CACHES}}}" }
+
+test "images come first, and in each kind what frees the most, with what's in use last" {
+    let d = hemodock.docker.read_disk(old())?
+    let lines: Vec<str> = ["${t.name} ${t.frees}${if t.is_used { " used" } else { "" }}" for t in d.things]
+    assert lines == [
+        "postgres 700", "Shop (unnamed, dddddddddddd) 300", "small:1 and 1 more 100", "shop/web:2 800 used", "unnamed image eeeeeeeeeeee 0 used",
+        "unnamed volume 0123456789ab 60", "data 50", "busy 9000 used", "elsewhere 0 used",
+        "Build cache 10",
+    ]
+    assert d.images == 2000 && d.volumes == 9110 && d.cache == 30
+    assert [t.is_unnamed for t in d.things] == [true, true, false, false, true, true, false, false, false, false]
+}
+
+test "older and newer Dockers say the same in other words" {
+    assert hemodock.docker.read_disk(old())? == hemodock.docker.read_disk(new())?
+}
+
+test "what Docker doesn't know can't be deleted" {
+    for text in [r#"{"Images":[{"Id":"sha256:a"}]}"#, r#"{"Volumes":[{"Name":"a"}]}"#, r#"{"Volumes":[{"Name":"a","UsageData":{"RefCount":-1,"Size":-1}}]}"#, r#"{"BuildCache":[{"InUse":true,"Size":5}]}"#] {
+        let d = hemodock.docker.read_disk(text)?
+        assert d.things.len() == 1 && d.things[0].is_used
+    }
+    assert hemodock.docker.read_disk("{}")?.things.len() == 0
+    let why = try { let _ = hemodock.docker.read_disk("[")?; "" } catch { e => hemodock.docker.explain(e), }
+    assert why == "Docker's answer about the disk makes no sense."
+}
+
+test "days are right, also around leap days and new years" {
+    for (at, want) in [(0u64, "1970-01-01"), (86_399u64, "1970-01-01"), (951_782_399u64, "2000-02-28"), (951_782_400u64, "2000-02-29"), (951_868_800u64, "2000-03-01"), (1_798_761_599u64, "2026-12-31"), (1_798_761_600u64, "2027-01-01"), (4_107_542_400u64, "2100-03-01")] {
+        assert hemodock.docker.day(at) == want
+    }
+}

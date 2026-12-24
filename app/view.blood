@@ -102,6 +102,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         window(m, mut v)
         question(m, mut v)
+        disk_question(m, mut v)
     }
 }
 
@@ -131,7 +132,9 @@ priv fn window(m: Model, mut v: ui.View<Msg>) {
     v.row("window", ui.Box { style: v.style(ui.Style { bg: ink(BACK) }), w: .Fill, h: .Fill }) { mut v =>
         side(m, mut v)
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if m.container() is .Some(c) {
+            if m.is_on_disk {
+                disk_page(m, mut v)
+            } else if m.container() is .Some(c) {
                 head(m, c, mut v)
                 body(m, mut v)
                 if m.open is .Some(line) { detail(line, mut v) }
@@ -170,6 +173,13 @@ priv fn side(m: Model, mut v: ui.View<Msg>) {
         v.text("brand", "Hemodock", brand)
         let up = m.containers.count { c => hemodock.docker.is_up(c.state) }
         v.text("count", if m.trouble != "" { "Can't reach Docker" } else { "${up} running, ${m.containers.len() - up} stopped" }, quiet)
+        let color = if m.is_on_disk { PICKED } else { 0x261c20 }
+        v.row("disk", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: ink(color), hover_bg: ink(if m.is_on_disk { PICKED } else { EDGE }) }), w: .Fill, align: .Center }) { mut v =>
+            v.on_click(Msg.ShowDisk)
+            v.text("name", "Disk", v.style(words(TEXT, 13.0, ui.FACE_MEDIUM)))
+            v.spacer("push", .Fill, .Fixed(0.0))
+            if m.page.has_looked { v.text("size", size_text(m.page.disk.images + m.page.disk.volumes + m.page.disk.cache), quiet) }
+        }
         v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
             let project = ""
             for i in 0..m.containers.len() {
@@ -187,7 +197,7 @@ priv fn side(m: Model, mut v: ui.View<Msg>) {
 }
 
 priv fn entry(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
-    let is_picked = c.id == m.picked
+    let is_picked = c.id == m.picked && !m.is_on_disk
     let (color, meaning) = health(c)
     let doing = m.doing_to(c.id)
     let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: if is_picked { ink(PICKED) } else { ink(PANEL) }, hover_bg: if is_picked { ink(PICKED) } else { ink(0x261c20) } })

@@ -211,3 +211,46 @@ test "what containers use is shown, but not for stopped ones" {
     assert hemodock.cpu_text(.None) == "–"
     for (n, want) in [(0u64, "0 MB"), (999_400_000u64, "999 MB"), (999_600_000u64, "1.0 GB"), (1_449_000_000u64, "1.4 GB"), (1_950_000_000u64, "2.0 GB")] { assert hemodock.memory_text(n) == want }
 }
+
+priv fn disk_screen() -> Screen {
+    let s = open(some())
+    s.click(ui.Id.root().child("all").child("window").child("side").child("disk"))
+    assert s.m.take_chore() is .Some(_) && s.says("Adding it all up…")
+    s.m.hear(hemodock.News.OnDisk(hemodock.demo_disk()))
+    s.look()
+    s
+}
+
+/// The place of thing `i` on the page: the titles come in between.
+priv fn on_page(i: u64) -> ui.Id { area().child("body").child("rows").index(i + if i >= 9 { 3 } else if i >= 7 { 2 } else { 1 }) }
+
+test "picking on the disk page and saying yes deletes just that" {
+    let s = disk_screen()
+    for words in ["Images 9.3 GB   Volumes 2.4 GB   Build cache 6.1 GB", "python:3.12", "frees 420 MB of 980 MB", "in use   440 MB", "17.8 GB"] { assert s.says(words) }
+    assert !s.says("Delete…")
+    s.click(on_page(1))
+    s.click(on_page(7))
+    // This one's in use.
+    s.click(on_page(8))
+    assert s.says("2 things picked, which frees at least 1.7 GB")
+    s.click(area().child("foot").child("clean"))
+    assert s.says("Delete 2 things?") && s.says("old-shop_data. Volumes often hold databases") && s.m.take_chore() is .None
+    s.click(ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers").child("delete"))
+    assert s.m.take_chore() is .Some(.Clean(all)) && all.len() == 2 && all[0].name == "shop/web:2.3" && all[1].name == "old-shop_data"
+    assert s.says("Deleting… 0 of 2") && !s.says("Pick all")
+}
+
+test "keeping what was picked deletes nothing" {
+    for way in 0u64..3 {
+        let s = disk_screen()
+        s.click(area().child("head").child("picks").child("unused"))
+        s.click(area().child("foot").child("clean"))
+        assert s.says("Delete 5 things?")
+        match way {
+            0 => s.click(ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers").child("keep")),
+            1 => s.do_(.Key { key: .Escape }),
+            _ => s.do_(.Key { key: .Enter }),
+        }
+        assert s.m.take_chore() is .None && s.m.page.picked().len() == 5
+    }
+}

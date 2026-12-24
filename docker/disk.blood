@@ -1,0 +1,193 @@
+/// What Docker keeps on the disk.
+namespace hemodock.docker
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { Image, Volume, BuildCache }
+
+/// Something that takes up room and can go on its own.
+@derive(std.Eq, std.Show)
+pub struct Thing {
+    pub kind: Kind
+    /// What Docker calls it: an image's number, or a volume's name.
+    pub id: str
+    pub name: str
+    /// The day it was made, as in `2026-12-24`, or empty.
+    pub made: str
+    /// How many bytes come free when only this goes. Images share parts, so several together can free more.
+    pub frees: u64
+    /// How many bytes it takes up together with what it shares.
+    pub size: u64
+    /// A container needs it, or it can't be told whether one does. Then it can't go.
+    pub is_used: bool
+    /// Nothing names it any more, mostly because a newer one took over its name.
+    pub is_unnamed: bool
+}
+
+/// Everything on the disk, and how much each kind takes up, in bytes.
+@derive(std.Eq, std.Show)
+pub struct Disk {
+    pub things: Vec<Thing> = []
+    pub images: u64 = 0
+    pub volumes: u64 = 0
+    pub cache: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawImage {
+    id: str
+    @std.Json(omit_empty: true) repo_tags: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) repo_digests: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) labels: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true) created: Option<i64> = .None
+    // Docker says -1 when it didn't work something out.
+    @std.Json(omit_empty: true) containers: Option<i64> = .None
+    @std.Json(omit_empty: true) size: Option<i64> = .None
+    @std.Json(omit_empty: true) shared_size: Option<i64> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawUsage {
+    @std.Json(omit_empty: true) ref_count: Option<i64> = .None
+    @std.Json(omit_empty: true) size: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawVolume {
+    name: str
+    @std.Json(omit_empty: true) created_at: Option<str> = .None
+    @std.Json(omit_empty: true) usage_data: Option<RawUsage> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawCache {
+    @std.Json(omit_empty: true) in_use: Option<bool> = .None
+    @std.Json(omit_empty: true) shared: Option<bool> = .None
+    @std.Json(omit_empty: true) size: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawImages {
+    @std.Json(omit_empty: true) items: Option<Vec<RawImage>> = .None
+    @std.Json(omit_empty: true) total_size: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawVolumes { @std.Json(omit_empty: true) items: Option<Vec<RawVolume>> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawCaches { @std.Json(omit_empty: true) items: Option<Vec<RawCache>> = .None }
+
+/// Docker's answer. Newer ones use the last three, older ones the others.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawDisk {
+    @std.Json(omit_empty: true) layers_size: Option<i64> = .None
+    @std.Json(omit_empty: true) images: Option<Vec<RawImage>> = .None
+    @std.Json(omit_empty: true) volumes: Option<Vec<RawVolume>> = .None
+    @std.Json(omit_empty: true) build_cache: Option<Vec<RawCache>> = .None
+    @std.Json(omit_empty: true) image_usage: Option<RawImages> = .None
+    @std.Json(omit_empty: true) volume_usage: Option<RawVolumes> = .None
+    @std.Json(omit_empty: true) build_cache_usage: Option<RawCaches> = .None
+}
+
+/// What takes up room on the disk. Docker has to add it all up, which can take a while.
+pub fn disk(places: Vec<str>, stop: std.tasks.CancelToken) -> Disk
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    read_disk(patiently(places, "/system/df?verbose=1", "the disk", stop)?)?
+}
+
+/// Reads Docker's answer to `GET /system/df`: images, volumes, then the build cache, with what frees the most first and what's
+/// in use last.
+pub fn read_disk(text: str) -> Disk fails { Trouble } {
+    let raw = try { std.json.decode<RawDisk>(text)? } catch { _ => fail Trouble.Unreadable { what: "the disk" }, }
+    let new_images = raw.image_usage ?? RawImages {}
+    let images = raw.images ?? new_images.items ?? []
+    let volumes = raw.volumes ?? (raw.volume_usage ?? RawVolumes {}).items ?? []
+    let caches = raw.build_cache ?? (raw.build_cache_usage ?? RawCaches {}).items ?? []
+    let all = Disk { images: bytes(.Some(raw.layers_size ?? new_images.total_size ?? 0)) }
+    for i in images { all.things.push(image(i)) }
+    for v in volumes {
+        let usage = v.usage_data ?? RawUsage {}
+        all.volumes += bytes(usage.size)
+        let made = v.created_at ?? ""
+        all.things.push(Thing {
+            kind: .Volume, id: v.name.clone(), name: if is_number(v.name) { "unnamed volume ${short(v.name)}" } else { v.name.clone() }, made: if made.len() >= 10 { made[0..10].clone() } else { "" }
+            frees: bytes(usage.size), size: bytes(usage.size), is_used: (usage.ref_count ?? -1) != 0, is_unnamed: is_number(v.name)
+        })
+    }
+    let clearable: u64 = 0
+    for c in caches {
+        // What's shared belongs to an image, stays with it, and is counted there.
+        if c.shared ?? false { continue }
+        all.cache += bytes(c.size)
+        if !(c.in_use ?? false) { clearable += bytes(c.size) }
+    }
+    if caches.len() > 0 { all.things.push(Thing { kind: .BuildCache, id: "", name: "Build cache", made: "", frees: clearable, size: all.cache, is_used: clearable == 0, is_unnamed: false }) }
+    all.things.sort_by { a, b => place(a).cmp(place(b)) }
+    all
+}
+
+priv fn bytes(n: Option<i64>) -> u64 { std.num.max(0i64, n ?? 0).to_u64() }
+
+/// Sorts by kind, then what can go, then what frees the most.
+priv fn place(t: Thing) -> str {
+    let kind = match t.kind { .Image => "0", .Volume => "1", .BuildCache => "2" }
+    let rest = "${10_000_000_000_000_000_000u64 + (1_000_000_000_000_000_000 - std.num.min(t.frees, 1_000_000_000_000_000_000))}"
+    "${kind}${if t.is_used { "1" } else { "0" }}${rest}${t.name}${t.id}"
+}
+
+priv fn image(r: RawImage) -> Thing {
+    let labels = r.labels ?? Map.new()
+    let number = short(if r.id.starts_with("sha256:") { r.id[7..r.id.len()].clone() } else { r.id.clone() })
+    let names: Vec<str> = [t.clone() for t in r.repo_tags ?? [] if t != "<none>:<none>"]
+    let digests = r.repo_digests ?? []
+    let title = labels.get("org.opencontainers.image.title") ?? labels.get("com.docker.compose.service") ?? ""
+    let name = if names.len() > 0 {
+        let more = names.len() - 1
+        if more > 0 { "${names[0]} and ${more} more" } else { names[0].clone() }
+    } else if digests.len() > 0 && !digests[0].starts_with("<none>") {
+        image_name(digests[0])
+    } else if title != "" {
+        "${title} (unnamed, ${number})"
+    } else {
+        "unnamed image ${number}"
+    }
+    let size = bytes(r.size)
+    Thing {
+        kind: .Image, id: r.id.clone(), name, made: if r.created is .Some(at) && at > 0 { day(at.to_u64()) } else { "" }
+        frees: size.saturating_sub(bytes(r.shared_size)), size, is_used: (r.containers ?? -1) != 0, is_unnamed: names.len() == 0
+    }
+}
+
+/// Docker names a volume itself, with 64 digits, when nobody else does.
+priv fn is_number(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for i in 0..64 {
+        let c = name.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+/// The day of a moment, given in seconds since 1970, in UTC.
+pub fn day(seconds: u64) -> str {
+    // Counts from 1 March of the year 0, so that a leap day comes last. An era is 400 years.
+    let days = seconds / 86_400 + 719_468
+    let of_era = days % 146_097
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * of_year + 2) / 153
+    let d = of_year - (153 * m + 2) / 5 + 1
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = days / 146_097 * 400 + year_of_era + if month <= 2 { 1 } else { 0 }
+    "${year}-${two(month)}-${two(d)}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }

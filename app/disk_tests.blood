@@ -1,0 +1,146 @@
+namespace hemodock.disk_tests
+
+/// On the disk page, with the made-up disk: images 0 to 6, of which 5 and 6 are in use, volumes 7 and 8, of which 8 is in
+/// use, and the build cache as 9.
+priv fn on_disk() -> hemodock.Model {
+    let m = hemodock.demo_model()
+    m.change(hemodock.Msg.ShowDisk)
+    assert m.take_chore() == .Some(hemodock.Chore.Look)
+    m.hear(hemodock.News.OnDisk(hemodock.demo_disk()))
+    m
+}
+
+priv fn names(m: hemodock.Model) -> Vec<str> { [t.name.clone() for t in m.page.picked()] }
+
+test "the disk is only added up when someone looks, and once at a time" {
+    let m = hemodock.demo_model()
+    assert m.take_chore() is .None
+    m.change(hemodock.Msg.ShowDisk)
+    m.change(hemodock.Msg.LookAgain)
+    assert m.take_chore() == .Some(hemodock.Chore.Look) && m.page.is_looking && m.take_chore() is .None
+    m.hear(hemodock.News.NoDisk { why: "Docker isn't running." })
+    assert m.page.trouble == "Docker isn't running." && !m.page.is_looking
+    m.change(hemodock.Msg.Pick { id: "2" })
+    assert !m.is_on_disk
+    m.change(hemodock.Msg.ShowDisk)
+    assert m.take_chore() == .Some(hemodock.Chore.Look)
+    m.hear(hemodock.News.OnDisk(hemodock.demo_disk()))
+    assert m.page.trouble == ""
+    m.change(hemodock.Msg.Pick { id: "1" })
+    m.change(hemodock.Msg.ShowDisk)
+    assert m.take_chore() is .None
+    m.change(hemodock.Msg.LookAgain)
+    assert m.take_chore() is .Some(_)
+}
+
+test "nothing's picked at first, and what's in use never is" {
+    let m = on_disk()
+    assert names(m).len() == 0
+    for i in 0u64..20 { m.change(hemodock.Msg.Toggle { thing: i }) }
+    assert m.page.picks == [true, true, true, true, true, false, false, true, false, true]
+    m.change(hemodock.Msg.Toggle { thing: 0 })
+    assert m.page.picks[0] == false
+}
+
+test "picking images in one go leaves volumes and the build cache alone" {
+    let m = on_disk()
+    m.change(hemodock.Msg.PickImages { only_unnamed: false })
+    assert m.page.picks == [true, true, true, true, true, false, false, false, false, false]
+    m.change(hemodock.Msg.PickImages { only_unnamed: true })
+    assert m.page.picks == [false, false, true, true, true, false, false, false, false, false]
+    // A volume that was picked by hand stays picked.
+    m.change(hemodock.Msg.Toggle { thing: 7 })
+    m.change(hemodock.Msg.PickImages { only_unnamed: true })
+    assert m.page.picks[7]
+    m.change(hemodock.Msg.EscapeKey)
+    assert names(m).len() == 0
+}
+
+test "only a yes to the question deletes, and it deletes exactly what's picked" {
+    let m = on_disk()
+    m.change(hemodock.Msg.Clean)
+    m.change(hemodock.Msg.CleanNow)
+    assert !m.page.is_asking && m.take_chore() is .None
+    m.change(hemodock.Msg.Toggle { thing: 1 })
+    m.change(hemodock.Msg.Toggle { thing: 7 })
+    m.change(hemodock.Msg.CleanNow)
+    assert m.take_chore() is .None
+    for no in [hemodock.Msg.Keep, .EscapeKey] {
+        m.change(hemodock.Msg.Clean)
+        assert m.page.is_asking
+        m.change(no)
+        m.change(hemodock.Msg.CleanNow)
+        assert !m.page.is_asking && m.take_chore() is .None && names(m).len() == 2
+    }
+    m.change(hemodock.Msg.Clean)
+    m.change(hemodock.Msg.CleanNow)
+    let all = hemodock.demo_disk().things
+    assert m.take_chore() == .Some(hemodock.Chore.Clean([all[1].clone(), all[7].clone()]))
+    // Until it's done, nothing else happens to the disk.
+    m.change(hemodock.Msg.Toggle { thing: 2 })
+    m.change(hemodock.Msg.PickNothing)
+    m.change(hemodock.Msg.Clean)
+    m.change(hemodock.Msg.CleanNow)
+    m.change(hemodock.Msg.LookAgain)
+    assert m.take_chore() is .None && names(m).len() == 2
+}
+
+test "a new look at the disk forgets what was picked, and takes back the question" {
+    let m = on_disk()
+    m.change(hemodock.Msg.Toggle { thing: 0 })
+    m.change(hemodock.Msg.LookAgain)
+    assert m.take_chore() == .Some(hemodock.Chore.Look)
+    m.change(hemodock.Msg.Clean)
+    assert !m.page.is_asking
+    m.change(hemodock.Msg.Toggle { thing: 1 })
+    assert !m.page.picks[1]
+    m.page.is_asking = true
+    let less = hemodock.demo_disk()
+    less.things.drop_front(1)
+    m.hear(hemodock.News.OnDisk(move less))
+    m.change(hemodock.Msg.CleanNow)
+    assert names(m).len() == 0 && m.take_chore() is .None && m.page.picks.len() == 9
+}
+
+test "afterwards it says how it went, and looks again" {
+    let m = on_disk()
+    m.change(hemodock.Msg.Toggle { thing: 0 })
+    m.change(hemodock.Msg.Clean)
+    m.change(hemodock.Msg.CleanNow)
+    let _ = m.take_chore()
+    assert hemodock.disk_state(m.page) == "Deleting… 0 of 1"
+    m.hear(hemodock.News.Deleted(hemodock.Progress { done: 1, of: 1 }))
+    m.hear(hemodock.News.AllDeleted { gone: 1, freed: 1_010_000_000, refused: [], why: "" })
+    assert m.take_chore() == .Some(hemodock.Chore.Look) && m.page.deleting is .None
+    assert hemodock.disk_state(m.page) == "Deleted 1 thing, which freed at least 1.0 GB."
+    assert hemodock.outcome(0, 0, ["shop"], "Docker says: in use (409)") == "Docker kept shop. Docker says: in use (409)"
+    assert hemodock.outcome(3, 5_000_000, ["a", "b"], "Why.") == "Deleted 3 things, which freed at least 5 MB. Docker kept 2 things. Why."
+}
+
+test "the question names every kind that goes, and up to five volumes" {
+    let all = hemodock.demo_disk().things
+    assert hemodock.what_goes([all[0].clone()]) == ["1 image. You only get them back by downloading or building them again."]
+    let volumes: Vec<hemodock.docker.Thing> = []
+    for i in 0..7 {
+        let t = all[7].clone()
+        t.name = "v${i}"
+        volumes.push(move t)
+    }
+    assert hemodock.what_goes(volumes) == ["7 volumes, with all the data inside: v0, v1, v2, v3, v4 and 2 more. Volumes often hold databases, and there's no way back."]
+    assert hemodock.what_goes([all[9].clone()]) == ["The build cache. The next builds take longer."]
+    assert hemodock.frees([all[0].clone(), all[1].clone()]) == 1_430_000_000
+}
+
+test "the list scrolls by whole rows and stops at both ends" {
+    let p = hemodock.Page {}
+    p.show(hemodock.demo_disk())
+    let height = hemodock.DISK_ROW * 5.0 + 7.0
+    // 10 things and 3 titles.
+    assert p.rows.len() == 13 && p.in_view(height) == (0, 5)
+    for (dy, first) in [(20.0f32, 0u64), (20.0f32, 1), (1.0e6f32, 8), (-38.0f32, 7), (-1.0e6f32, 0), (-5.0f32, 0), (38.0f32, 1)] {
+        p.scroll(dy, height)
+        assert p.in_view(height) == (first, first + 5)
+    }
+    p.scroll(1.0e6, height)
+    assert p.in_view(10_000.0) == (0, 13) && p.in_view(0.0) == (8, 8)
+}

@@ -15,6 +15,20 @@ pub enum News {
     Uses(Vec<Use>)
     /// Something that was asked for is done, or not. `why` is empty when nothing went wrong.
     Done { id: str, why: str }
+    /// What's on the disk.
+    OnDisk(hemodock.docker.Disk)
+    NoDisk { why: str }
+    /// This many things are deleted by now, or refused.
+    Deleted(Progress)
+    /// All that was picked has had its turn. `refused` are the names of what Docker kept, and `why` is its first reason.
+    AllDeleted { gone: u64, freed: u64, refused: Vec<str>, why: str }
+}
+
+/// Work on the disk, which can take long.
+@derive(std.Eq, std.Show)
+pub enum Chore {
+    Look
+    Clean(Vec<hemodock.docker.Thing>)
 }
 
 /// How much of the computer one container uses.
@@ -61,6 +75,16 @@ pub enum Msg {
     /// The answers to that question.
     Delete { id: str }
     Keep
+    ShowDisk
+    /// Adds up the disk again.
+    LookAgain
+    Toggle { thing: u64 }
+    PickImages { only_unnamed: bool }
+    PickNothing
+    /// Asks whether what's picked can go.
+    Clean
+    /// Yes, it can.
+    CleanNow
 }
 
 pub struct Model {
@@ -91,10 +115,18 @@ pub struct Model {
     asks_about: str = ""
     /// What went wrong with the last thing done to the picked container, or empty.
     refusal: str = ""
+    /// The disk page is in view, instead of a container.
+    is_on_disk: bool = false
+    page: Page = Page {}
+    /// The next work on the disk, until someone takes it.
+    chore: Option<Chore> = .None
 }
 
 /// Heights in points, which the window and the scrolling have to agree on.
 pub const HEAD: f32 = 124.0
+/// The top and the bottom of the disk page.
+pub const DISK_HEAD: f32 = 132.0
+pub const DISK_FOOT: f32 = 48.0
 pub const FOOT: f32 = 30.0
 pub const DETAIL: f32 = 150.0
 pub const SIDE: f32 = 300.0
@@ -112,6 +144,21 @@ pub fn Model.take_order(mut m: Model) -> Option<Order> {
     let order = m.order.clone()
     m.order = .None
     order
+}
+
+pub fn Model.take_chore(mut m: Model) -> Option<Chore> {
+    let chore = m.chore.clone()
+    m.chore = .None
+    chore
+}
+
+/// How tall the list on the disk page is.
+pub fn Model.disk_height(m: Model) -> f32 { std.num.max(0.0, m.height - DISK_HEAD - DISK_FOOT) }
+
+priv fn Model.look(mut m: Model) {
+    if m.page.is_looking || m.page.deleting is .Some(_) { return }
+    m.page.is_looking = true
+    m.chore = .Some(.Look)
 }
 
 /// What's being done to container `id`.
@@ -190,6 +237,18 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.doing.retain { o => o.id != id }
             if id == m.picked { m.refusal = why.clone() }
         },
+        .OnDisk(disk) => m.page.show(disk),
+        .NoDisk { why } => {
+            m.page.is_looking = false
+            m.page.trouble = why.clone()
+        },
+        .Deleted(progress) => m.page.deleting = .Some(progress),
+        .AllDeleted { gone, freed, refused, why } => {
+            m.page.deleting = .None
+            m.page.pick_nothing()
+            m.page.outcome = outcome(gone, freed, refused, why)
+            m.look()
+        },
     }
 }
 
@@ -201,11 +260,35 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.height = height
             m.fit()
         },
-        .Pick { id } => m.pick(id),
+        .Pick { id } => {
+            m.is_on_disk = false
+            m.pick(id)
+        },
+        .ShowDisk => {
+            m.is_on_disk = true
+            m.asks_about = ""
+            if !m.page.has_looked { m.look() }
+        },
+        .LookAgain => m.look(),
+        .Toggle { thing } => m.page.toggle(thing),
+        .PickImages { only_unnamed } => m.page.pick_images(only_unnamed),
+        .PickNothing => m.page.pick_nothing(),
+        .Clean => m.page.is_asking = !m.page.is_looking && m.page.deleting is .None && m.page.picked().len() > 0,
+        .CleanNow => {
+            let all = m.page.picked()
+            // Only after the question, and only once.
+            if m.page.is_asking && all.len() > 0 && m.page.deleting is .None {
+                m.page.deleting = .Some(Progress { done: 0, of: all.len() })
+                m.page.outcome = ""
+                m.chore = .Some(.Clean(move all))
+            }
+            m.page.is_asking = false
+        },
         .Step { by } => {
             if m.containers.len() == 0 { return }
             let at = (m.containers.find_index { c => c.id == m.picked } ?? 0).to_i64() + by
             let last = m.containers.len().to_i64() - 1
+            m.is_on_disk = false
             m.pick(m.containers[std.num.max(0i64, std.num.min(at, last)).to_u64()].id.clone())
         },
         .Search { query } => m.log.search(query),
@@ -219,18 +302,24 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             if id != "" && id == m.asks_about { m.do_(id, .Delete) }
             m.asks_about = ""
         },
-        .Keep => m.asks_about = "",
-        .EscapeKey => if m.asks_about != "" {
+        .Keep => {
             m.asks_about = ""
+            m.page.is_asking = false
+        },
+        .EscapeKey => if m.asks_about != "" || m.page.is_asking {
+            m.asks_about = ""
+            m.page.is_asking = false
+        } else if m.is_on_disk {
+            m.page.pick_nothing()
         } else if m.open is .Some(_) {
             m.open = .None
             m.fit()
         } else {
             m.log.search("")
         },
-        .Scroll { dy } => m.log.scroll(dy),
-        .Page { by } => m.log.scroll(by * std.num.max(ROW, m.log.height - ROW)),
-        .ToEnd => m.log.to_end(),
+        .Scroll { dy } => if m.is_on_disk { m.page.scroll(dy, m.disk_height()) } else { m.log.scroll(dy) },
+        .Page { by } => if m.is_on_disk { m.page.scroll(by * m.disk_height(), m.disk_height()) } else { m.log.scroll(by * std.num.max(ROW, m.log.height - ROW)) },
+        .ToEnd => if m.is_on_disk { m.page.scroll(1.0e9, m.disk_height()) } else { m.log.to_end() },
         .Open { line } => {
             let clicked = (try m.log.lines.get(line)).ok()
             m.open = if clicked == m.open { .None } else { clicked }
@@ -238,3 +327,14 @@ pub fn Model.change(mut m: Model, msg: Msg) {
         },
     }
 }
+
+/// How deleting went, in a sentence or two.
+pub fn outcome(gone: u64, freed: u64, refused: Vec<str>, why: str) -> str {
+    let good = if gone == 0 { "" } else { "Deleted ${things(gone)}, which freed at least ${memory_text(freed)}." }
+    if refused.len() == 0 { return good }
+    let bad = "Docker kept ${if refused.len() == 1 { cut(refused[0], 40) } else { things(refused.len()) }}. ${why}"
+    if good == "" { bad } else { "${good} ${bad}" }
+}
+
+/// `1 thing`, or `2 things`.
+pub fn things(n: u64) -> str { if n == 1 { "1 thing" } else { "${commas(n)} things" } }

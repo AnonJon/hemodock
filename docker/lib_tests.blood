@@ -267,3 +267,56 @@ test "what a container uses is asked for without waiting" {
         }
     }
 }
+
+priv fn thing(kind: hemodock.docker.Kind, id: str) -> hemodock.docker.Thing {
+    hemodock.docker.Thing { kind, id: id.clone(), name: "x", made: "", frees: 1, size: 1, is_used: false, is_unnamed: false }
+}
+
+/// Removes `t` from a Docker that answers `replies`: everything that was asked, then what the person is told.
+priv fn removed(t: hemodock.docker.Thing, replies: Vec<Reply>) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = new_path()
+    let listener = std.sys.Unix.listen(path, 8)?
+    defer hang_up(move listener, path)
+    scope {
+        let docker = fork { serve(listener, replies) ?? [] }
+        let told = try { hemodock.docker.remove([path.clone()], t, std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
+        let all: Vec<str> = [a.replace(" HTTP/1.1", "") for a in std.tasks.Task.join_ok(move docker)]
+        all.push(told)
+        all
+    }
+}
+
+test "each kind of thing is deleted in its own way, and never by force" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert removed(thing(.Volume, "shop_data-1.x"), [Reply { parts: ["HTTP/1.1 204 No Content\r\n\r\n"] }])? == ["DELETE /volumes/shop_data-1.x", "done"]
+        assert removed(thing(.BuildCache, ""), [reply(200, "{\"SpaceReclaimed\":5}")])? == ["POST /build/prune?all=1", "done"]
+        for names in ["{}", "{\"RepoTags\":null}", "{\"RepoTags\":[\"one:1\"]}"] {
+            assert removed(thing(.Image, "sha256:abc"), [reply(200, names), reply(200, "[]")])? == ["GET /images/sha256:abc/json", "DELETE /images/sha256:abc", "done"]
+        }
+        // By its names as they are now, not as they were when the list was made.
+        assert removed(thing(.Image, "sha256:abc"), [reply(200, "{\"RepoTags\":[\"one:1\",\"localhost:5000/a/two:2\"]}"), reply(200, "[]"), reply(200, "[]")])?
+            == ["GET /images/sha256:abc/json", "DELETE /images/one:1", "DELETE /images/localhost:5000/a/two:2", "done"]
+    }
+}
+
+test "Docker's no is final, and what's gone already is fine" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert removed(thing(.Volume, "a"), [reply(409, "{\"message\":\"volume is in use\"}")])? == ["DELETE /volumes/a", "Docker says: volume is in use (409)"]
+        assert removed(thing(.Volume, "a"), [reply(404, "{\"message\":\"no such volume\"}")])?[1] == "done"
+        assert removed(thing(.Image, "a"), [reply(404, "{\"message\":\"no such image\"}")])? == ["GET /images/a/json", "done"]
+        // One name that's gone doesn't mean that the others are.
+        assert removed(thing(.Image, "a"), [reply(200, "{\"RepoTags\":[\"b\",\"c\"]}"), reply(404, "{}"), reply(200, "[]")])? == ["GET /images/a/json", "DELETE /images/b", "DELETE /images/c", "done"]
+        // The first name that can't go stops the rest.
+        assert removed(thing(.Image, "a"), [reply(200, "{\"RepoTags\":[\"b\",\"c\"]}"), reply(409, "{\"message\":\"in use\"}")])? == ["GET /images/a/json", "DELETE /images/b", "Docker says: in use (409)"]
+    }
+}
+
+test "a name that would change the request isn't asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for id in ["a?force=1", "../containers/b", "", "a b", "a#", "a%2f"] {
+            assert removed(thing(.Volume, id), [])? == ["Docker's answer about the name of what to delete makes no sense."]
+        }
+        let tricky = removed(thing(.Image, "a"), [reply(200, "{\"RepoTags\":[\"b:1\",\"c?force=1\"]}")])?
+        assert tricky == ["GET /images/a/json", "Docker's answer about the image's names makes no sense."]
+    }
+}

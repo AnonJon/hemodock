@@ -1,0 +1,154 @@
+/// Draws the disk page.
+namespace hemodock
+
+/// `1.4 GB`, `36 MB`, or `<1 MB`.
+pub fn size_text(bytes: u64) -> str { if bytes > 0 && bytes < 500_000 { "<1 MB" } else { memory_text(bytes) } }
+
+pub fn kind_title(k: hemodock.docker.Kind) -> str { match k { .Image => "Images", .Volume => "Volumes", .BuildCache => "Build cache" } }
+
+priv fn disk_page(m: Model, mut v: ui.View<Msg>) {
+    disk_head(m, mut v)
+    let p = m.page
+    if p.rows.len() == 0 {
+        let (title, hint) = if p.trouble != "" { ("Can't look at the disk", p.trouble.clone()) } else if p.is_looking || !p.has_looked { ("Adding it all up…", "This can take Docker a few seconds.") } else { ("Nothing here", "Docker keeps nothing on the disk.") }
+        message(title, hint, mut v)
+    } else {
+        disk_rows(m, mut v)
+    }
+    disk_foot(m, mut v)
+}
+
+priv fn disk_head(m: Model, mut v: ui.View<Msg>) {
+    let p = m.page
+    let area = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 10.0, specified: true } })
+    let title = v.style(words(TEXT, 16.0, ui.FACE_SEMIBOLD))
+    let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
+    let bad = v.style(words(RED, 12.0, ui.FACE_REGULAR))
+    let plain = v.style(button(TEXT))
+    v.col("head", ui.Box { style: area, w: .Fill, h: .Fixed(DISK_HEAD), gap: 10.0 }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("name", "Disk", title)
+            v.spacer("push", .Fill, .Fixed(0.0))
+            if p.is_looking { v.text("looking", "Adding it all up…", quiet) } else if p.deleting is .None { v.button_styled("again", "Look again", plain, Msg.LookAgain) }
+        }
+        v.row("facts", ui.Box { w: .Fill, h: .Fixed(16.0), align: .Center }) { mut v =>
+            if p.trouble != "" { v.text("trouble", cut(p.trouble, 110), bad) } else { v.text("sizes", "Images ${size_text(p.disk.images)}   Volumes ${size_text(p.disk.volumes)}   Build cache ${size_text(p.disk.cache)}", quiet) }
+        }
+        v.row("picks", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            if p.rows.len() > 0 && p.deleting is .None && !p.is_looking {
+                v.button_styled("unnamed", "Pick unnamed images", plain, Msg.PickImages { only_unnamed: true })
+                v.button_styled("unused", "Pick all unused images", plain, Msg.PickImages { only_unnamed: false })
+                v.button_styled("nothing", "Pick nothing", plain, Msg.PickNothing)
+            }
+        }
+    }
+}
+
+priv fn disk_rows(m: Model, mut v: ui.View<Msg>) {
+    let p = m.page
+    let area = v.style(ui.Style { clip_children: true })
+    let (first, end) = p.in_view(m.disk_height())
+    v.stack("body", ui.Box { style: area, w: .Fill, h: .Fixed(m.disk_height()) }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill }) { mut v =>
+            for r in first..end {
+                match p.rows[r] {
+                    .Title(kind) => {
+                        let title = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 0.0, specified: true }, ..words(QUIET, 11.0, ui.FACE_SEMIBOLD) })
+                        v.row_ix(r - first, ui.Box { style: title, w: .Fill, h: .Fixed(DISK_ROW), align: .Center }) { mut v => v.text("kind", kind_title(kind), v.style(words(QUIET, 11.0, ui.FACE_SEMIBOLD))) }
+                    },
+                    .Item(i) => item(p, i, r - first, mut v),
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(Msg.Scroll { dy }),
+        _ => .Pass,
+    } }
+}
+
+priv fn item(p: Page, i: u64, at: u64, mut v: ui.View<Msg>) {
+    let t = p.disk.things[i]
+    let is_picked = p.picks[i]
+    let row = v.style(ui.Style { bg: if is_picked { ink(PICKED) } else { ink(BACK) }, hover_bg: if is_picked { ink(PICKED) } else { ink(PANEL) }, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true } })
+    let box = v.style(ui.Style { bg: if is_picked { ink(RED) } else { ink(BACK) }, border: if is_picked { ink(RED) } else { ink(GREY) }, border_w: 1.5, radius: 4.0 })
+    let tick = v.style(ui.Style { color: ink(0xffffff), font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center) })
+    let name = v.style(words(if t.is_used { QUIET } else { TEXT }, 13.0, ui.FACE_REGULAR))
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    v.row_ix(at, ui.Box { style: row, w: .Fill, h: .Fixed(DISK_ROW), gap: 12.0, align: .Center }) { mut v =>
+        if t.is_used {
+            v.spacer("no_box", .Fixed(16.0), .Fixed(16.0))
+        } else {
+            v.on_click(Msg.Toggle { thing: i })
+            v.describe(0, if is_picked { "picked" } else { "not picked" })
+            v.stack("box", ui.Box { style: box, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if is_picked { v.text_box("tick", "✓", .Fill, .Fill, tick) } }
+        }
+        v.text("name", cut(t.name, 60), name)
+        v.text("made", t.made, quiet)
+        v.spacer("push", .Fill, .Fixed(0.0))
+        v.text("size", size_note(t), quiet)
+    }
+}
+
+/// What a thing takes up, and what comes of it when it goes.
+pub fn size_note(t: hemodock.docker.Thing) -> str {
+    if t.is_used { return if t.kind is .BuildCache { "nothing to clear" } else { "in use   ${size_text(t.size)}" } }
+    if t.frees == t.size { size_text(t.size) } else { "frees ${size_text(t.frees)} of ${size_text(t.size)}" }
+}
+
+priv fn disk_foot(m: Model, mut v: ui.View<Msg>) {
+    let p = m.page
+    let bar = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true } })
+    let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
+    let red = v.style(ui.Style { bg: ink(RED), hover_bg: ink(0xf0506a), border: ink(RED), ..button(0xffffff) })
+    v.row("foot", ui.Box { style: bar, w: .Fill, h: .Fixed(DISK_FOOT), gap: 14.0, align: .Center }) { mut v =>
+        v.text("state", cut(disk_state(p), 110), quiet)
+        v.spacer("push", .Fill, .Fixed(0.0))
+        if p.deleting is .None && !p.is_looking && p.picked().len() > 0 { v.button_styled("clean", "Delete…", red, Msg.Clean) }
+    }
+}
+
+/// The line at the bottom of the page.
+pub fn disk_state(p: Page) -> str {
+    if p.deleting is .Some(d) { return "Deleting… ${commas(d.done)} of ${commas(d.of)}" }
+    let all = p.picked()
+    if all.len() > 0 { return "${things(all.len())} picked, which frees at least ${size_text(frees(all))}" }
+    if p.outcome != "" { return p.outcome.clone() }
+    "Pick what can go. What a container needs can't be picked."
+}
+
+/// What goes when the answer is yes, one line for each kind.
+pub fn what_goes(all: Vec<hemodock.docker.Thing>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let images = all.count { t => t.kind is .Image }
+    if images > 0 { lines.push("${if images == 1 { "1 image" } else { "${commas(images)} images" }}. You only get them back by downloading or building them again.") }
+    let names: Vec<str> = [cut(t.name, 40) for t in all if t.kind is .Volume]
+    if names.len() > 0 {
+        let list = names[0].clone()
+        for i in 1..std.num.min(5u64, names.len()) { list.push(", ${names[i]}") }
+        if names.len() > 5 { list.push(" and ${commas(names.len() - 5)} more") }
+        lines.push("${if names.len() == 1 { "1 volume" } else { "${commas(names.len())} volumes" }}, with all the data inside: ${list}. Volumes often hold databases, and there's no way back.")
+    }
+    if all.count({ t => t.kind is .BuildCache }) > 0 { lines.push("The build cache. The next builds take longer.") }
+    lines
+}
+
+priv fn disk_question(m: Model, mut v: ui.View<Msg>) {
+    if !m.page.is_asking { return }
+    let all = m.page.picked()
+    ui.kit.dialog(mut v, "question", true, "Delete ${things(all.len())}?", .Dark, Msg.Keep, |mut v| { disk_answers(all, mut v) })
+}
+
+priv fn disk_answers(all: Vec<hemodock.docker.Thing>, mut v: ui.View<Msg>) {
+    let text = v.style(words(TEXT, 13.0, ui.FACE_REGULAR))
+    let keep = v.style(button(TEXT))
+    let delete = v.style(ui.Style { bg: ink(RED), hover_bg: ink(0xf0506a), border: ink(RED), ..button(0xffffff) })
+    let lines = what_goes(all)
+    for i in 0..lines.len() { v.text_box("line${i}", lines[i], .Fill, .Hug, text) }
+    v.text_box("frees", "This frees at least ${size_text(frees(all))}.", .Fill, .Hug, text)
+    v.row("answers", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.spacer("push", .Fill, .Fixed(0.0))
+        v.button_styled("keep", if all.len() == 1 { "Keep it" } else { "Keep them" }, keep, Msg.Keep)
+        v.button_styled("delete", "Delete", delete, Msg.CleanNow)
+    }
+}

@@ -1,4 +1,4 @@
-/// Changes containers. This is the only file that does.
+/// Changes what Docker has. This is the only file that does.
 namespace hemodock.docker
 
 /// What can be done to a container.
@@ -19,18 +19,74 @@ pub fn actions(s: State) -> Vec<Action> {
 }
 
 /// How long Docker may take. It gives a program 10 seconds to stop by itself, or as long as the container's owner chose.
-priv const PATIENCE_MS: u64 = 10 * 60 * 1000
+const PATIENCE_MS: u64 = 10 * 60 * 1000
 
 /// Does `action` to container `id`, and returns when it's done, or fails when `stop` is cancelled first. Docker itself then
 /// goes on. Doing what's already so is fine. Deleting never forces anything: Docker refuses while the container runs.
 pub fn act(places: Vec<str>, id: str, action: Action, stop: std.tasks.CancelToken)
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
-    let url = "http://docker/containers/${id}"
-    let asked = match action {
-        .Start => http.ClientRequest.post("${url}/start"),
-        .Stop => http.ClientRequest.post("${url}/stop"),
-        .Restart => http.ClientRequest.post("${url}/restart"),
-        .Resume => http.ClientRequest.post("${url}/unpause"),
+    let path = "/containers/${id}"
+    match action {
+        .Start => change(places, .Post, "${path}/start", stop)?,
+        .Stop => change(places, .Post, "${path}/stop", stop)?,
+        .Restart => change(places, .Post, "${path}/restart", stop)?,
+        .Resume => change(places, .Post, "${path}/unpause", stop)?,
+        .Delete => change(places, .Delete, path, stop)?,
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawNames { @std.Json(omit_empty: true) repo_tags: Option<Vec<str>> = .None }
+
+/// Deletes `t` from the disk for good. Docker refuses when a container needs it, and nothing here insists. It's fine when it was
+/// gone already.
+pub fn remove(places: Vec<str>, t: Thing, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    if t.kind is .BuildCache { return change(places, .Post, "/build/prune?all=1", stop)? }
+    if !is_plain(t.id) { fail Trouble.Unreadable { what: "the name of what to delete" } }
+    if t.kind is .Volume { return drop_(places, "/volumes/${t.id}", stop)? }
+    let about = try { whole(places, "/images/${t.id}/json", "the image", stop)? } catch { e => return unless_gone(e)?, }
+    let names = (try std.json.decode<RawNames>(about)).ok() ?? RawNames {}
+    let tags: Vec<str> = names.repo_tags ?? []
+    // Docker only deletes an image with several names by taking them off one by one. The image goes with the last.
+    if tags.len() < 2 { return drop_(places, "/images/${t.id}", stop)? }
+    for tag in tags { if !is_plain(tag) { fail Trouble.Unreadable { what: "the image's names" } } }
+    for tag in tags { drop_(places, "/images/${tag}", stop)? }
+}
+
+/// Deletes what's at `path`, if it's still there.
+priv fn drop_(places: Vec<str>, path: str, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    try { change(places, .Delete, path, stop)? } catch { e => unless_gone(e)?, }
+}
+
+/// Fails with `e`, unless it says that there's no such thing.
+priv fn unless_gone(e: Trouble) fails { Trouble } {
+    if e is .Said { status, .. } && status == 404 { return }
+    fail e.clone()
+}
+
+/// It has nothing in it that means something else in an address, such as a `?`.
+priv fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let is_letter = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        // . _ - / : @
+        if !is_letter && c != 46 && c != 95 && c != 45 && c != 47 && c != 58 && c != 64 { return false }
+    }
+    name != "" && !name.contains("..")
+}
+
+@derive(Copy)
+enum How { Post, Delete }
+
+/// Asks Docker to change something, and returns when it has.
+priv fn change(places: Vec<str>, how: How, path: str, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let url = "http://docker${path}"
+    let asked = match how {
+        .Post => http.ClientRequest.post(url),
         .Delete => http.ClientRequest.delete(url),
     }.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: PATIENCE_MS, total_ms: PATIENCE_MS, idle_ms: PATIENCE_MS })
     let fd = dial(places)?

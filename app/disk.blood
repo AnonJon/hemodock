@@ -1,0 +1,101 @@
+/// The disk page: what's on the disk, and what's picked to go. Nothing here talks to Docker or draws.
+namespace hemodock
+
+/// How tall a row of the disk page is, in points.
+pub const DISK_ROW: f32 = 38.0
+
+/// One row of the page.
+@derive(Copy, std.Eq, std.Show)
+pub enum Row {
+    Title(hemodock.docker.Kind)
+    /// The thing at this place in `things`.
+    Item(u64)
+}
+
+/// How far the deleting is.
+@derive(Copy, std.Eq, std.Show)
+pub struct Progress {
+    done: u64
+    of: u64
+}
+
+pub struct Page {
+    disk: hemodock.docker.Disk = hemodock.docker.Disk {}
+    rows: Vec<Row> = []
+    /// Whether each of the things is picked.
+    picks: Vec<bool> = []
+    /// Docker is adding it all up.
+    is_looking: bool = false
+    has_looked: bool = false
+    /// Why it couldn't be read, or empty.
+    trouble: str = ""
+    /// Something's being deleted.
+    deleting: Option<Progress> = .None
+    /// How the last deleting went, or empty.
+    outcome: str = ""
+    is_asking: bool = false
+    /// The first row in view.
+    top: u64 = 0
+    /// What's left of a scroll that wasn't a whole row, in points.
+    rest: f32 = 0.0
+}
+
+/// Shows what Docker found. Nothing's picked then: what was picked may be something else by now.
+pub fn Page.show(mut p: Page, disk: hemodock.docker.Disk) {
+    p.is_looking = false
+    p.has_looked = true
+    p.trouble = ""
+    p.is_asking = false
+    p.disk = disk.clone()
+    p.picks = [false for _ in 0..disk.things.len()]
+    p.rows = []
+    for i in 0..disk.things.len() {
+        let kind = disk.things[i].kind
+        if i == 0 || disk.things[i - 1].kind != kind { p.rows.push(.Title(kind)) }
+        p.rows.push(.Item(i))
+    }
+}
+
+pub fn Page.can_pick(p: Page, i: u64) -> bool { i < p.picks.len() && !p.disk.things[i].is_used && !p.is_looking && p.deleting is .None }
+
+pub fn Page.toggle(mut p: Page, i: u64) { if p.can_pick(i) { p.picks[i] = !p.picks[i] } }
+
+/// Picks every image that no container needs, or only those without a name. Volumes hold data, so they're only ever picked
+/// one by one.
+pub fn Page.pick_images(mut p: Page, only_unnamed: bool) {
+    for i in 0..p.picks.len() {
+        let t = p.disk.things[i]
+        if t.kind is .Image && p.can_pick(i) { p.picks[i] = !only_unnamed || t.is_unnamed }
+    }
+}
+
+pub fn Page.pick_nothing(mut p: Page) { if p.deleting is .None { p.picks = [false for _ in 0..p.picks.len()] } }
+
+pub fn Page.picked(p: Page) -> Vec<hemodock.docker.Thing> {
+    let all: Vec<hemodock.docker.Thing> = []
+    for i in 0..p.picks.len() { if p.picks[i] { all.push(p.disk.things[i].clone()) } }
+    all
+}
+
+/// How many bytes come free at least.
+pub fn frees(all: Vec<hemodock.docker.Thing>) -> u64 {
+    let sum: u64 = 0
+    for t in all { sum += t.frees }
+    sum
+}
+
+/// How many rows fit in `height`.
+priv fn fits(height: f32) -> u64 { (std.num.max(0.0f32, height) / DISK_ROW).to_u64() }
+
+pub fn Page.scroll(mut p: Page, dy: f32, height: f32) {
+    let last = p.rows.len().saturating_sub(fits(height))
+    let to = std.num.min(p.top, last).to_f32() * DISK_ROW + p.rest + dy
+    p.top = std.num.min(last, (std.num.max(0.0f32, to) / DISK_ROW).to_u64())
+    p.rest = if to <= 0.0 || p.top == last { 0.0 } else { to - p.top.to_f32() * DISK_ROW }
+}
+
+/// The rows in view: from the first up to the second.
+pub fn Page.in_view(p: Page, height: f32) -> (u64, u64) {
+    let first = std.num.min(p.top, p.rows.len().saturating_sub(fits(height)))
+    (first, std.num.min(p.rows.len(), first + fits(height)))
+}

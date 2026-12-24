@@ -117,3 +117,50 @@ priv fn read_log(places: Vec<str>, job: Job, box: std.sync.Channel<News>, bell: 
         ""
     } catch { e => hemodock.docker.explain(e), }
 }
+
+/// Does one chore after another. Returns when `chores` is closed, or `stop` is cancelled.
+pub fn clean(places: Vec<str>, chores: std.sync.Channel<Chore>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while (try chores.recv()) is .Ok(chore) {
+        if stop.is_cancelled() { return }
+        match chore {
+            .Look => {
+                let news = try { News.OnDisk(hemodock.docker.disk(places, stop)?) } catch { e => News.NoDisk { why: hemodock.docker.explain(e) }, }
+                tell(box, bell, move news)
+            },
+            .Clean(all) => delete_all(places, all, box, bell, stop),
+        }
+    }
+}
+
+priv fn delete_all(places: Vec<str>, all: Vec<hemodock.docker.Thing>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let left = all.clone()
+    let gone: u64 = 0
+    let freed: u64 = 0
+    loop {
+        let refused: Vec<hemodock.docker.Thing> = []
+        let first_why = ""
+        for t in left {
+            if stop.is_cancelled() { return }
+            let why = try {
+                hemodock.docker.remove(places, t, stop)?
+                ""
+            } catch { e => hemodock.docker.explain(e), }
+            if why == "" {
+                gone += 1
+                freed += t.frees
+            } else {
+                if first_why == "" { first_why = why.clone() }
+                refused.push(t.clone())
+            }
+            tell(box, bell, News.Deleted(Progress { done: gone + refused.len(), of: all.len() }))
+        }
+        // An image that others were made from can only go after them, so the refused ones get another turn while that helps.
+        if refused.len() == 0 || refused.len() == left.len() {
+            tell(box, bell, News.AllDeleted { gone, freed, refused: [t.name.clone() for t in refused], why: first_why })
+            return
+        }
+        left = move refused
+    }
+}
