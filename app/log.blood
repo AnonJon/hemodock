@@ -1,0 +1,105 @@
+/// The log on screen: which lines there are, which of them match the search, and which are in view.
+namespace hemodock
+
+/// The oldest lines go once there are more than this.
+pub const MAX_LINES: u64 = 50_000
+
+/// How many go at once, so that it doesn't happen on every new line.
+priv const DROP: u64 = 5_000
+
+/// The height of a line on screen, in points.
+pub const ROW: f32 = 18.0
+
+pub struct Log {
+    lines: Vec<hemodock.docker.Line> = []
+    /// Lines that match `query`, by their place in `lines`. Only used while there's a query.
+    hits: Vec<u64> = []
+    query: str = ""
+    /// The newest line stays in view.
+    is_following: bool = true
+    /// How far down the log is scrolled, in points. Only counts when it isn't following.
+    top: f32 = 0.0
+    /// The height of the part of the window that shows it, in points.
+    height: f32 = 0.0
+    /// Lines up to this time are here already: the log is being read again.
+    known_until: str = ""
+}
+
+/// The rows in view: from `first` up to `end`, and how far the first one starts above the edge, in points.
+@derive(Copy, std.Eq, std.Show)
+pub struct Rows {
+    first: u64
+    end: u64
+    above: f32
+}
+
+/// How many rows there are to scroll through.
+pub fn Log.len(l: Log) -> u64 { if l.query == "" { l.lines.len() } else { l.hits.len() } }
+
+/// The line in row `row`, as its place in `lines`.
+pub fn Log.at(l: Log, row: u64) -> u64 { if l.query == "" { row } else { l.hits[row] } }
+
+pub fn Log.add(mut l: Log, new: Vec<hemodock.docker.Line>) {
+    for line in new {
+        if l.known_until != "" {
+            // Docker writes times so that a later one always sorts after an earlier one.
+            if line.at <= l.known_until { continue }
+            l.known_until = ""
+        }
+        if l.query != "" && matches(line.text, l.query) { l.hits.push(l.lines.len()) }
+        l.lines.push(line.clone())
+    }
+    if l.lines.len() > MAX_LINES { l.drop_oldest(l.lines.len() - MAX_LINES + DROP) }
+}
+
+priv fn Log.drop_oldest(mut l: Log, n: u64) {
+    let rows = n
+    if l.query != "" {
+        rows = 0
+        while rows < l.hits.len() && l.hits[rows] < n { rows += 1 }
+        l.hits.drop_front(rows)
+        for hit in mut l.hits { hit -= n }
+    }
+    l.lines.drop_front(n)
+    // What's in view stays in view.
+    l.top = std.num.max(0.0, l.top - rows.to_f32() * ROW)
+}
+
+/// The log is about to be read again from Docker: leave out what's here already.
+pub fn Log.read_again(mut l: Log) { l.known_until = if l.lines.len() == 0 { "" } else { l.lines[l.lines.len() - 1].at.clone() } }
+
+/// Shows only the lines with `query` in them, or all of them when it's empty.
+pub fn Log.search(mut l: Log, query: str) {
+    l.query = query.clone()
+    l.hits.clear()
+    if query != "" {
+        for i in 0..l.lines.len() { if matches(l.lines[i].text, query) { l.hits.push(i) } }
+    }
+    l.is_following = true
+}
+
+priv fn matches(text: str, query: str) -> bool { find(text, query) is .Some(_) }
+
+/// Where `query` first is in `text`, without minding whether A to Z are capitals.
+pub fn find(text: str, query: str) -> Option<u64> { if query == "" { .None } else { (try std.text.find_fold_from(text, query, 0)).ok() } }
+
+priv fn Log.lowest(l: Log) -> f32 { std.num.max(0.0, l.len().to_f32() * ROW - l.height) }
+
+/// Moves by `dy` points, down when it's positive. Reaching the end starts following again.
+pub fn Log.scroll(mut l: Log, dy: f32) {
+    let from = if l.is_following { l.lowest() } else { l.top }
+    let to = std.num.min(std.num.max(0.0, from + dy), l.lowest())
+    l.is_following = to >= l.lowest() && dy >= 0.0 || l.lowest() == 0.0
+    l.top = to
+}
+
+pub fn Log.to_end(mut l: Log) { l.is_following = true }
+
+pub fn Log.resize(mut l: Log, height: f32) { l.height = std.num.max(0.0, height) }
+
+pub fn Log.rows(l: Log) -> Rows {
+    let top = if l.is_following { l.lowest() } else { std.num.min(l.top, l.lowest()) }
+    let first = (top / ROW).to_u64()
+    let end = std.num.min(l.len(), first + (l.height / ROW).to_u64() + 2)
+    Rows { first: std.num.min(first, end), end, above: top - first.to_f32() * ROW }
+}

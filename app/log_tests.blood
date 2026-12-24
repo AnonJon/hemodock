@@ -1,0 +1,135 @@
+namespace hemodock.log_tests
+
+priv fn line(n: u64) -> hemodock.docker.Line {
+    let digits = "${1_000_000 + n}"
+    hemodock.docker.Line { at: "2026-12-19T17:02:42.00${digits}Z", text: "line ${n}${if n % 10 == 3 { " ERROR" } else { "" }}" }
+}
+
+priv fn some(from: u64, to: u64) -> Vec<hemodock.docker.Line> { [line(n) for n in from..to] }
+
+priv fn filled(n: u64) -> hemodock.Log {
+    let l = hemodock.Log {}
+    l.resize(180.0)
+    l.add(some(0, n))
+    l
+}
+
+priv fn first_and_last(l: hemodock.Log) -> (str, str) {
+    let r = l.rows()
+    (l.lines[l.at(r.first)].text.clone(), l.lines[l.at(r.end - 1)].text.clone())
+}
+
+test "the newest line stays in view while more come in" {
+    let l = filled(100)
+    assert first_and_last(l) == ("line 90", "line 99")
+    l.add(some(100, 250))
+    assert first_and_last(l) == ("line 240", "line 249")
+}
+
+test "scrolled up, nothing moves when more comes in, and the end starts it again" {
+    let l = filled(100)
+    l.scroll(-180.0)
+    assert !l.is_following && first_and_last(l).0 == "line 80"
+    let was = l.rows()
+    l.add(some(100, 200))
+    assert l.rows() == was
+    l.scroll(1.0e9)
+    assert l.is_following && first_and_last(l).1 == "line 199"
+    l.scroll(-1.0e9)
+    assert l.rows() == hemodock.Rows { first: 0, end: 12, above: 0.0 }
+    l.to_end()
+    assert first_and_last(l).1 == "line 199"
+}
+
+test "a row can be partly in view" {
+    let l = filled(100)
+    l.scroll(-1.0e9)
+    l.scroll(25.0)
+    assert l.rows() == hemodock.Rows { first: 1, end: 13, above: 7.0 }
+}
+
+test "a log that fits is always followed" {
+    let l = filled(3)
+    l.scroll(-50.0)
+    assert l.is_following && l.rows() == hemodock.Rows { first: 0, end: 3, above: 0.0 }
+    let empty = hemodock.Log {}
+    empty.scroll(-1.0)
+    assert empty.rows() == hemodock.Rows { first: 0, end: 0, above: 0.0 }
+}
+
+test "a search shows matching lines only, also new ones" {
+    let l = filled(100)
+    l.search("error")
+    assert l.len() == 10 && first_and_last(l) == ("line 3 ERROR", "line 93 ERROR")
+    l.add(some(100, 120))
+    assert l.len() == 12 && first_and_last(l).1 == "line 113 ERROR"
+    l.search("nowhere")
+    assert l.len() == 0 && l.rows().end == 0
+    l.search("")
+    assert l.len() == 120
+}
+
+test "a search doesn't mind capitals, and says where the match is" {
+    assert hemodock.find("An Error here", "eRRor") == .Some(3)
+    assert hemodock.find("Größe", "GR") == .Some(0) && hemodock.find("Größe", "öß") == .Some(2) && hemodock.find("Größe", "Ö") is .None
+    assert hemodock.find("x", "") is .None
+}
+
+test "the oldest lines go, and what's in view stays" {
+    for query in ["", "ERROR"] {
+        let l = filled(hemodock.MAX_LINES)
+        l.search(query)
+        l.scroll(-900.0)
+        let was = first_and_last(l)
+        l.add(some(hemodock.MAX_LINES, hemodock.MAX_LINES + 1))
+        assert l.lines.len() == 45_000 && l.lines[0].text == "line 5001"
+        assert first_and_last(l) == was
+        for i in 0..l.len() { assert query == "" || l.lines[l.at(i)].text.contains("ERROR") }
+        // Until it's the lines in view that go.
+        l.scroll(-1.0e9)
+        l.add(some(hemodock.MAX_LINES + 1, hemodock.MAX_LINES + 5_002))
+        assert l.rows().first == 0
+    }
+}
+
+test "reading a log again leaves out what's there already" {
+    let l = filled(50)
+    l.read_again()
+    l.add(some(20, 40))
+    l.add(some(40, 60))
+    assert l.lines.len() == 60 && l.lines[50] == line(50) && l.lines[59] == line(59)
+    // A container may well write two lines at the same moment.
+    l.add([line(59)])
+    assert l.lines.len() == 61
+    let empty = hemodock.Log {}
+    empty.read_again()
+    empty.add(some(0, 2))
+    assert empty.lines.len() == 2
+}
+
+test "the rows in view always exist and fill the window" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let l = hemodock.Log {}
+        let next: u64 = 0
+        let ok = true
+        for _ in 0..t.pick(30) {
+            match t.pick(6) {
+                0 => l.resize(t.pick(600).to_f32()),
+                1 => l.scroll(t.pick(2000).to_f32() - 1000.0),
+                2 => l.search(if t.pick(2) == 0 { "" } else { "ERROR" }),
+                3 => l.to_end(),
+                _ => {
+                    let n = t.pick(80)
+                    l.add(some(next, next + n))
+                    next += n
+                },
+            }
+            let r = l.rows()
+            let shown = (r.end - r.first).to_f32() * hemodock.ROW - r.above
+            if r.end > l.len() || r.above < 0.0 || r.above >= hemodock.ROW { ok = false }
+            if shown < std.num.min(l.height, l.len().to_f32() * hemodock.ROW) - 0.01 { ok = false }
+            if l.is_following && l.len() > 0 && r.end != l.len() { ok = false }
+        }
+        ok
+    }
+}

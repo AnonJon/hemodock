@@ -1,0 +1,236 @@
+/// Draws the window.
+namespace hemodock
+
+priv const BACK: u32 = 0x120e10
+priv const PANEL: u32 = 0x1a1417
+priv const EDGE: u32 = 0x33262b
+priv const TEXT: u32 = 0xeee6e8
+priv const QUIET: u32 = 0x9c8a90
+priv const RED: u32 = 0xe5384f
+priv const PICKED: u32 = 0x3a1a22
+priv const GREEN: u32 = 0x4cc38a
+priv const AMBER: u32 = 0xf0a840
+priv const GREY: u32 = 0x6b5d62
+
+/// How wide a letter of the log is, in points.
+priv const LETTER: f32 = 7.23
+
+priv fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+priv fn words(rgb: u32, size: f32, face: u8) -> ui.Style { ui.Style { color: ink(rgb), font: ui.Font.sized(size, face) } }
+
+/// The colour of the dot in front of a container, and what it means.
+pub fn health(c: hemodock.docker.Container) -> (u32, str) {
+    if c.is_unhealthy && hemodock.docker.is_up(c.state) { return (RED, "Unhealthy") }
+    match c.state {
+        .Running => (GREEN, "Running"),
+        .Paused => (AMBER, "Paused"),
+        .Restarting => (AMBER, "Restarting"),
+        .Created => (GREY, "Not started yet"),
+        .Exited => (GREY, "Stopped"),
+        .Dead => (RED, "Dead"),
+        .Unknown => (GREY, "Unknown"),
+    }
+}
+
+/// `text`, cut so that it takes up at most `letters`.
+pub fn cut(text: str, letters: u64) -> str {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        // The first byte of a letter; the others all start with the bits 10.
+        if text.byte(at) & 0xc0 != 0x80 {
+            if n == letters { return "${text[0..at]}…" }
+            n += 1
+        }
+        at += 1
+    }
+    text.clone()
+}
+
+/// Splits `text` around the first match of `query`.
+pub fn around(text: str, query: str) -> (str, str, str) {
+    let .Some(from) = find(text, query) else { return (text.clone(), "", "") }
+    let to = from + query.len()
+    (text[0..from].clone(), text[from..to].clone(), text[to..text.len()].clone())
+}
+
+/// A number with commas, as in `12,345`.
+pub fn commas(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let command = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 102 }, command, Msg.FindKey)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapeKey)
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Step { by: -1 })
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Step { by: 1 })
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.Page { by: -1.0 })
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.Page { by: 1.0 })
+    v.key(ui.KeyIn.End, ui.Mods {}, Msg.ToEnd)
+    v.row("window", ui.Box { style: v.style(ui.Style { bg: ink(BACK) }), w: .Fill, h: .Fill }) { mut v =>
+        side(m, mut v)
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if m.container() is .Some(c) {
+                head(m, c, mut v)
+                body(m, mut v)
+                if m.open is .Some(line) { detail(line, mut v) }
+                foot(m, mut v)
+            } else {
+                let (title, hint) = nothing(m)
+                message(title, hint, mut v)
+            }
+        }
+    }
+}
+
+/// What to say when there's no log to show.
+pub fn nothing(m: Model) -> (str, str) {
+    if !m.has_looked { return ("Looking for Docker…", "") }
+    if m.trouble != "" { return ("No Docker", m.trouble.clone()) }
+    if m.containers.len() == 0 { return ("No containers", "They show up here as soon as there are some.") }
+    if m.picked != "" { return ("This container is gone", "Pick another one on the left.") }
+    ("", "")
+}
+
+priv fn message(title: str, hint: str, mut v: ui.View<Msg>) {
+    let big = v.style(words(TEXT, 18.0, ui.FACE_SEMIBOLD))
+    let small = v.style(words(QUIET, 13.0, ui.FACE_REGULAR))
+    v.col("nothing", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.text("title", title, big)
+        v.text("hint", hint, small)
+    }
+}
+
+priv fn side(m: Model, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets.all(12.0) })
+    let brand = v.style(words(RED, 17.0, ui.FACE_BOLD))
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    v.col("side", ui.Box { style: panel, w: .Fixed(SIDE), h: .Fill, gap: 10.0 }) { mut v =>
+        v.text("brand", "Hemodock", brand)
+        let up = m.containers.count { c => hemodock.docker.is_up(c.state) }
+        v.text("count", if m.trouble != "" { "Can't reach Docker" } else { "${up} running, ${m.containers.len() - up} stopped" }, quiet)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            let project = ""
+            for i in 0..m.containers.len() {
+                let c = m.containers[i]
+                let title = if !hemodock.docker.is_up(c.state) { "Stopped" } else if c.project == "" { "Others" } else { c.project.clone() }
+                if title != project {
+                    let gap = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 10.0, right: 0.0, bottom: 4.0, specified: true }, color: ink(QUIET), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+                    v.text("p${i}", title, gap)
+                    project = title
+                }
+                entry(c, c.id == m.picked, mut v)
+            }
+        }
+    }
+}
+
+priv fn entry(c: hemodock.docker.Container, is_picked: bool, mut v: ui.View<Msg>) {
+    let (color, meaning) = health(c)
+    let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: if is_picked { ink(PICKED) } else { ink(PANEL) }, hover_bg: if is_picked { ink(PICKED) } else { ink(0x261c20) } })
+    let dot = v.style(ui.Style { bg: ink(color), radius: 4.0 })
+    let name = v.style(words(if hemodock.docker.is_up(c.state) { TEXT } else { QUIET }, 13.0, ui.FACE_MEDIUM))
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    v.row(c.id, ui.Box { style: row, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(Msg.Pick { id: c.id.clone() })
+        v.describe(0, "${c.name}, ${meaning}")
+        v.rect("dot", ui.Box { style: dot, w: .Fixed(8.0), h: .Fixed(8.0) })
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("name", cut(c.name, 32), name)
+            v.text("image", cut(c.image, 40), quiet)
+        }
+    }
+}
+
+priv fn head(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    let (color, meaning) = health(c)
+    let area = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 10.0, specified: true } })
+    let title = v.style(words(TEXT, 16.0, ui.FACE_SEMIBOLD))
+    let state = v.style(words(color, 12.0, ui.FACE_MEDIUM))
+    let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
+    let field = v.style(ui.Style { bg: ink(PANEL), border: ink(EDGE), border_w: 1.0, radius: 7.0, color: ink(if m.log.query == "" { QUIET } else { TEXT }), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true } })
+    v.col("head", ui.Box { style: area, w: .Fill, h: .Fixed(HEAD), gap: 10.0 }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, gap: 12.0, align: .Baseline }) { mut v =>
+            v.text("name", cut(c.name, 48), title)
+            v.text("state", meaning, state)
+            let ports = ""
+            for p in c.ports { ports.push("  localhost:${p.outside}") }
+            v.text("status", cut("${c.status}${ports}", 80), quiet)
+        }
+        v.field("find", "Search this log (⌘F)", m.log.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }) { move query => Msg.Search { query: move query } }
+    }
+}
+
+priv fn body(m: Model, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { clip_children: true })
+    let plain = words(TEXT, 12.0, ui.FACE_MONO)
+    let normal = v.style(plain)
+    let error = v.style(ui.Style { color: ink(0xff9aa5), ..plain })
+    let mark = v.style(ui.Style { color: ink(BACK), ..plain })
+    // A text has no background of its own.
+    let mark_box = v.style(ui.Style { bg: ink(AMBER), radius: 2.0 })
+    let line_style = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }, hover_bg: ink(PANEL) })
+    let letters = (std.num.max(80.0, m.width - SIDE - 44.0) / LETTER).to_u64()
+    v.stack("body", ui.Box { style: area, w: .Fill, h: .Fixed(m.log.height) }) { mut v =>
+        let rows = m.log.rows()
+        let up = ui.Insets { left: 0.0, top: -rows.above, right: 0.0, bottom: 0.0, specified: true }
+        v.col("rows", ui.Box { w: .Fill, pad: up }) { mut v =>
+            for row in rows.first..rows.end {
+                let at = m.log.at(row)
+                let line = m.log.lines[at]
+                v.row_ix(row - rows.first, ui.Box { style: line_style, w: .Fill, h: .Fixed(ROW), align: .Center }) { mut v =>
+                    v.on_click(Msg.Open { line: at })
+                    let ink = if line.is_error { error } else { normal }
+                    let (before, match_, after) = around(cut(line.text, letters), m.log.query)
+                    v.text("a", before, ink)
+                    if match_ != "" {
+                        v.row("b", ui.Box { style: mark_box, w: .Hug }) { mut v => v.text("match", match_, mark) }
+                        v.text("c", after, ink)
+                    }
+                }
+            }
+        }
+        if m.log.len() == 0 {
+            let quiet = v.style(ui.Style { pad: ui.Insets.all(16.0), color: ink(QUIET), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.text("empty", if m.log.query != "" { "No line has “${cut(m.log.query, 60)}” in it." } else { "Nothing in this log yet." }, quiet)
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(Msg.Scroll { dy }),
+        _ => .Pass,
+    } }
+}
+
+priv fn detail(line: hemodock.docker.Line, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true } })
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    let mono = v.style(words(TEXT, 12.0, ui.FACE_MONO))
+    v.col("detail", ui.Box { style: panel, w: .Fill, h: .Fixed(DETAIL), gap: 6.0 }) { mut v =>
+        v.text("at", "${line.at.replace("T", "  ").replace("Z", " UTC")}${if line.is_error { "  error output" } else { "" }}", quiet)
+        v.scroll("all", ui.Box { w: .Fill, h: .Fill }) { mut v => v.text_box("text", line.text, .Fill, .Hug, mono) }
+    }
+}
+
+priv fn foot(m: Model, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true } })
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    let link = v.style(words(RED, 11.0, ui.FACE_SEMIBOLD))
+    v.row("foot", ui.Box { style: bar, w: .Fill, h: .Fixed(FOOT), gap: 14.0, align: .Center }) { mut v =>
+        v.text("lines", foot_text(m), quiet)
+        if !m.log.is_following { v.button_styled("end", "Go to the newest line ↓", link, Msg.ToEnd) }
+    }
+}
+
+pub fn foot_text(m: Model) -> str {
+    let lines = if m.log.query == "" { "${commas(m.log.lines.len())} lines" } else { "${commas(m.log.len())} of ${commas(m.log.lines.len())} lines" }
+    let state = if m.log_trouble != "" { m.log_trouble.clone() } else if m.trouble != "" { m.trouble.clone() } else if m.has_ended { "The log has ended." } else { "Live" }
+    "${lines}   ${state}"
+}

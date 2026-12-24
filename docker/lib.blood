@@ -1,0 +1,138 @@
+/// Reads from Docker over its socket, a file on this computer.
+///
+/// Nothing here can change a container: every request comes from `request`, which only makes `GET`s.
+namespace hemodock.docker
+
+/// Why something couldn't be read.
+@derive(std.Eq, std.Show)
+pub enum Trouble {
+    /// Nothing answers at any of the places where Docker could be.
+    NotRunning
+    /// `DOCKER_HOST` names a Docker that this can't reach.
+    WrongHost { host: str }
+    /// There's a Docker, but this user may not talk to it.
+    NotAllowed { path: str }
+    /// Docker said no.
+    Said { status: u16, message: str }
+    /// The answer makes no sense.
+    Unreadable { what: str }
+    /// The connection broke. `detail` is for whoever looks for the cause.
+    Lost { detail: str }
+}
+
+/// What to tell the person at the screen.
+pub fn explain(t: Trouble) -> str {
+    match t {
+        .NotRunning => "Docker isn't running. Start OrbStack, Docker Desktop or Colima.",
+        .WrongHost { host } => "DOCKER_HOST is ${host}, but only a Docker on this computer works (unix://...).",
+        .NotAllowed { path } => "You aren't allowed to use Docker at ${path}.",
+        .Said { status, message } => "Docker says: ${message} (${status})",
+        .Unreadable { what } => "Docker's answer about ${what} makes no sense.",
+        .Lost { .. } => "Lost the connection to Docker.",
+    }
+}
+
+/// The most an answer may hold.
+priv const MAX_ANSWER: u64 = 64 * 1024 * 1024
+
+/// Where Docker's socket could be, best first. `host` is `DOCKER_HOST`, and wins when it's set.
+pub fn places(host: str, home: str) -> Vec<str> fails { Trouble } {
+    if host.starts_with("unix://") { return [host[7..host.len()].clone()] }
+    if host != "" { fail Trouble.WrongHost { host: host.clone() } }
+    let all: Vec<str> = ["/var/run/docker.sock"]
+    if home != "" {
+        for p in [".orbstack/run/docker.sock", ".docker/run/docker.sock", ".colima/default/docker.sock"] { all.push("${home}/${p}") }
+    }
+    all
+}
+
+/// Every container, running or not. Asks the first of `places` where something answers.
+pub fn containers(places: Vec<str>) -> Vec<Container> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    read_containers(whole(places, "/containers/json?all=1", "the list of containers")?)?
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawConfig { tty: bool = false }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawDetails { config: RawConfig }
+
+@derive(std.Json)
+struct RawMessage { @std.Json(omit_empty: true) message: str = "" }
+
+/// Follows container `id`'s log: its last `tail` lines, then new ones as they come. `each` gets them in batches. Returns
+/// when the log ends, which is when the container stops, or when `stop` is cancelled.
+pub fn follow(places: Vec<str>, id: str, tail: u64, stop: std.tasks.CancelToken, each: |Vec<Line>| -> ())
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let about = whole(places, "/containers/${id}/json", "the container")?
+    let details = try { std.json.decode<RawDetails>(about)? } catch { _ => fail Trouble.Unreadable { what: "the container" }, }
+    let reader = Reader.new(details.config.tty)
+    let is_log = true
+    let said_no: Option<Trouble> = .None
+    let path = "/containers/${id}/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail=${tail}"
+    let fd = dial(places)?
+    try {
+        provide { http.TlsNone } {
+            let s = http.HttpStream.open_fd_with_cancel(move fd, request(path, 0), limits(.None), stop)?
+            defer http.HttpStream.close(move s)
+            if s.status() != 200 { said_no = .Some(refusal(s.status(), s.read_all_bytes_with_cancel(stop)?)) }
+            while is_log && said_no is .None {
+                let .Some(bytes) = s.next_chunk_with_cancel(stop)? else { break }
+                let lines: Vec<Line> = []
+                try { reader.feed(bytes, mut lines)? } catch { NotALog => is_log = false, }
+                if lines.len() > 0 { each(lines) }
+            }
+        }
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.Cancelled, .. } => return,
+        e => fail lost(e),
+    }
+    if said_no is .Some(no) { fail no }
+    if !is_log { fail Trouble.Unreadable { what: "the log" } }
+    let rest: Vec<Line> = []
+    reader.finish(mut rest)
+    if rest.len() > 0 { each(rest) }
+}
+
+/// Asks for `path` and returns the whole answer.
+priv fn whole(places: Vec<str>, path: str, what: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let fd = dial(places)?
+    let (status, body) = try {
+        provide { http.TlsNone } {
+            let s = http.HttpStream.open_fd(move fd, request(path, 10_000), limits(.Some(MAX_ANSWER)))?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            (status, s.read_all_bytes()?)
+        }
+    } catch { e => fail lost(e), }
+    if status != 200 { fail refusal(status, body) }
+    try { std.text.from_utf8(body)? } catch { _ => fail Trouble.Unreadable { what: what.clone() }, }
+}
+
+/// Connects to the first of `places` where something answers.
+priv fn dial(places: Vec<str>) -> std.os.Fd needs { std.sys.Unix } fails { Trouble } {
+    let refused = ""
+    for p in places {
+        try { return std.sys.Unix.connect(p)? } catch { e => if e.kind is .Denied && refused == "" { refused = p.clone() }, }
+    }
+    if refused != "" { fail Trouble.NotAllowed { path: refused } }
+    fail Trouble.NotRunning
+}
+
+/// The only kind of request there is: one that changes nothing. It may take `limit_ms`, or forever when that's 0.
+priv fn request(path: str, limit_ms: u64) -> http.ClientRequest {
+    http.ClientRequest.get("http://docker${path}").with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: limit_ms, idle_ms: limit_ms })
+}
+
+priv fn limits(most: Option<u64>) -> http.StreamConfig { http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: most } }
+
+priv fn refusal(status: u16, body: Vec<u8>) -> Trouble {
+    let text = std.text.from_utf8_lossy(body)
+    // Docker explains itself in JSON, but whatever sits in front of it may not.
+    let said = (try std.json.decode<RawMessage>(text)).ok() ?? RawMessage {}
+    Trouble.Said { status, message: if said.message == "" { "no" } else { said.message.clone() } }
+}
+
+priv fn lost(e: http.ClientError) -> Trouble { Trouble.Lost { detail: std.text.show(e) } }

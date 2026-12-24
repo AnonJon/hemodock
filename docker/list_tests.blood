@@ -1,0 +1,44 @@
+namespace hemodock.docker.list_tests
+
+test "a container is read with everything the window shows" {
+    let text = r#"[{"Id":"0123456789abcdef","Names":["/shop-db-1"],"Image":"postgres:16@sha256:f2f9","State":"running","Status":"Up 8 days (healthy)","Labels":{"com.docker.compose.project":"shop","x":"y"},"Ports":[{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":15432,"Type":"tcp"},{"IP":"::","PrivatePort":5432,"PublicPort":15432,"Type":"tcp"},{"PrivatePort":9999,"Type":"tcp"}],"New":{"a":[1]}}]"#
+    assert hemodock.docker.read_containers(text)? == [hemodock.docker.Container {
+        id: "0123456789abcdef", name: "shop-db-1", image: "postgres:16", state: .Running, status: "Up 8 days (healthy)", is_unhealthy: false, project: "shop"
+        ports: [hemodock.docker.Port { outside: 15432, inside: 5432 }]
+    }]
+}
+
+test "ports always come in the same order" {
+    let got = hemodock.docker.read_containers(r#"[{"Id":"a","Ports":[{"PrivatePort":1,"PublicPort":9002},{"PrivatePort":2,"PublicPort":9001}]}]"#)?
+    assert got[0].ports == [hemodock.docker.Port { outside: 9001, inside: 2 }, hemodock.docker.Port { outside: 9002, inside: 1 }]
+}
+
+test "missing and empty parts are fine" {
+    let got = hemodock.docker.read_containers(r#"[{"Id":"0123456789abcdef","Names":null,"Image":"sha256:f6cb0ca97d226ecdbf4a","Ports":null,"Labels":null,"State":"unheard of"},{"Id":"ab"}]"#)?
+    assert got[0].name == "0123456789ab" && got[0].image == "unnamed image f6cb0ca97d22" && got[0].state is .Unknown
+    assert got[1].name == "ab" && got[1].status == "" && got[1].ports.len() == 0
+    assert hemodock.docker.read_containers("[]")?.len() == 0
+}
+
+priv fn one(name: str, state: str, project: str) -> str {
+    r#"{"Id":"NAME","Names":["/NAME"],"State":"STATE","Labels":{"com.docker.compose.project":"PROJECT"}}"#.replace("NAME", name).replace("STATE", state).replace("PROJECT", project)
+}
+
+test "the running ones come first, by project and then by name" {
+    let text = "[${one("z", "exited", "a")},${one("alone", "running", "")},${one("b", "paused", "shop")},${one("a", "restarting", "shop")},${one("y", "running", "app")},${one("c", "created", "a")},${one("d", "dead", "a")}]"
+    let names: Vec<str> = []
+    for c in hemodock.docker.read_containers(text)? { names.push(c.name.clone()) }
+    assert names == ["y", "a", "b", "alone", "c", "d", "z"]
+}
+
+test "an unhealthy container is noticed" {
+    let got = hemodock.docker.read_containers(r#"[{"Id":"a","State":"running","Status":"Up 3 weeks (unhealthy)"}]"#)?
+    assert got[0].is_unhealthy
+}
+
+test "something else than a list is refused" {
+    for text in ["", "{}", "[1]", "[{}]", "<html>"] {
+        let why = try { let _ = hemodock.docker.read_containers(text)?; "" } catch { e => hemodock.docker.explain(e), }
+        assert why == "Docker's answer about the list of containers makes no sense."
+    }
+}

@@ -1,0 +1,98 @@
+namespace hemodock.docker.frames_tests
+
+priv const TIME: str = "2026-12-19T17:02:42.060516185Z"
+
+/// `text` as Docker sends it for a container without a terminal.
+priv fn frame(kind: u8, text: str) -> Vec<u8> {
+    let n = text.len()
+    let b: Vec<u8> = [kind, 0, 0, 0]
+    b.push_u32_be(n.to_u32())
+    b.push_str(text)
+    b
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { all.append_copy(p) }
+    all
+}
+
+/// Feeds `bytes` in pieces of `size`.
+priv fn read(bytes: Vec<u8>, size: u64, has_terminal: bool) -> Vec<hemodock.docker.Line> fails { hemodock.docker.NotALog } {
+    let r = hemodock.docker.Reader.new(has_terminal)
+    let lines: Vec<hemodock.docker.Line> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        r.feed(bytes[at..end], mut lines)?
+        at = end
+    }
+    r.finish(mut lines)
+    lines
+}
+
+priv fn line(text: str, is_error: bool) -> hemodock.docker.Line { hemodock.docker.Line { at: TIME.clone(), text: text.clone(), is_error } }
+
+test "lines come out with their time and the output they were written to" {
+    let b = join([frame(1, "${TIME} hello\n"), frame(2, "${TIME} oh no\n"), frame(1, "${TIME} \n")])
+    assert read(b, 1000, false)? == [line("hello", false), line("oh no", true), line("", false)]
+}
+
+test "it doesn't matter where the bytes are cut" {
+    let b = join([frame(1, "${TIME} one\n${TIME} two\n"), frame(2, "${TIME} thr"), frame(1, "${TIME} four – ü\n"), frame(2, "ee\n"), frame(0, ""), frame(1, "${TIME} last")])
+    let want = [line("one", false), line("two", false), line("four – ü", false), line("three", true), line("last", false)]
+    for size in 1..b.len() + 1 { assert read(b, size, false)? == want }
+}
+
+test "a container with a terminal sends plain text" {
+    let b: Vec<u8> = []
+    b.push_str("${TIME} \u{1b}[1;32mready\u{1b}[0m\r\n${TIME} $ ")
+    for size in 1..b.len() + 1 { assert read(b, size, true)? == [line("ready", false), line("$ ", false)] }
+}
+
+test "colours, titles and control characters are left out" {
+    let cases: Vec<(str, str)> = [
+        ("\u{1b}[38;5;196mred\u{1b}[m", "red"), ("a\tb", "a    b"), ("\u{1b}]0;title\u{7}x", "x"), ("\u{1b}]0;title\u{1b}\\x", "x"),
+        ("\u{1b}(Bplain", "Bplain"), ("cut \u{1b}[3", "cut "), ("cut \u{1b}", "cut "), ("cut \u{1b}]0;t", "cut "), ("a\u{0}b\u{7f}c\r", "abc"),
+    ]
+    for (raw, want) in cases { assert read(frame(1, "${TIME} ${raw}\n"), 7, false)? == [line(want, false)] }
+}
+
+test "bytes that aren't text don't stop it" {
+    let b = frame(1, "${TIME} ab\n")
+    b[8 + 31] = 0xff
+    assert read(b, 5, false)?[0].text == "\u{fffd}b"
+}
+
+test "a very long line is cut, and the next one is whole" {
+    let long = "x".repeat(20_000)
+    let got = read(frame(1, "${TIME} ${long}\n${TIME} next\n"), 999, false)?
+    assert got.len() == 2 && got[1] == line("next", false)
+    assert got[0].text == "${"x".repeat(hemodock.docker.MAX_LINE - 31)} …"
+}
+
+test "a line without a time keeps all its text" {
+    for text in ["", "short", "2026-12-19 17:02:42 my own time", "2026-12-19T17:02:42.0605Zx", "2026-12-19T17:02:42 no end to this time at all"] {
+        assert read(frame(1, "${text}\n"), 3, false)? == [hemodock.docker.Line { at: "", text: text.clone(), is_error: false }]
+    }
+}
+
+priv fn not_a_log(b: Vec<u8>) -> bool { try { let _ = read(b, 3, false)?; false } catch { hemodock.docker.NotALog => true, } }
+
+test "bytes that aren't a log are refused" {
+    assert not_a_log([3, 0, 0, 0, 0, 0, 0, 1, 65])
+    assert not_a_log([1, 1, 0, 0, 0, 0, 0, 1, 65])
+    assert not_a_log([1, 0, 0, 0, 0xff, 0, 0, 1, 65])
+}
+
+test "anything at all can come in" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(200) { b.push(if t.pick(3) == 0 { t.pick(3).to_u8() } else { t.draw<u8>() }) }
+        let lines: Vec<hemodock.docker.Line> = []
+        let r = hemodock.docker.Reader.new(t.pick(2) == 0)
+        let _ = (try r.feed(b, mut lines)).ok()
+        r.finish(mut lines)
+        true
+    }
+}

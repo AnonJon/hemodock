@@ -1,0 +1,9 @@
+/// `docker` is `hemodock.docker`, which reads from Docker and knows nothing about windows. `app` is the window.
+Workspace {
+    members: ["docker", "app"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

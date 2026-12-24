@@ -1,0 +1,196 @@
+/// These talk to a pretend Docker on a real socket, never to the one on this computer.
+namespace hemodock.docker.lib_tests
+
+/// What the pretend Docker sends back, and whether it hangs up afterwards.
+priv struct Reply {
+    parts: Vec<str>
+    stays: bool = false
+}
+
+priv fn reply(status: u16, body: str) -> Reply {
+    Reply { parts: ["HTTP/1.1 ${status} Whatever\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"] }
+}
+
+/// The start of an answer whose length isn't known yet, and a piece of one.
+priv const ENDLESS: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+priv fn piece(text: str) -> str {
+    let n = text.len()
+    let digits = "0123456789abcdef"
+    "${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}\r\n${text}\r\n"
+}
+
+/// A log frame with one line, as text.
+priv fn logged(kind: str, text: str) -> str {
+    let n = "2026-12-19T17:02:42.060516185Z ${text}\n"
+    assert_short(n)
+    "${kind}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}${std.text.from_scalar(n.len().to_u32())}${n}"
+}
+
+priv fn assert_short(n: str) requires n.len() < 128 {}
+
+/// Answers one request after another with `replies`, each on its own connection, and returns what was asked.
+priv fn serve(listener: std.os.Fd, replies: Vec<Reply>) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let asked: Vec<str> = []
+    for r in replies {
+        let c = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let got = std.bytes.Bytes.with_capacity(4096)
+        while !(std.bytes.to_str(got.view_of()) ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(c, mut got, 4096)? == 0 { break }
+        }
+        let text = std.bytes.to_str(got.view_of()) ?? ""
+        asked.push(text[0..text.find("\r\n") ?? 0].clone())
+        for p in r.parts { std.sys.Net.send(c, p)? }
+        if r.stays {
+            // Until the other side hangs up.
+            while (std.sys.Net.recv_upto(c, mut got, 4096) ?? 0) > 0 {}
+        }
+    }
+    asked
+}
+
+/// A new place for a pretend Docker's socket. Not the usual folder for temporary files: the path has to be short.
+priv fn new_path() -> str needs { std.sys.Clock } { "/tmp/hemodock-${std.sys.Clock.now()}.sock" }
+
+priv fn hang_up(move listener: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net } {
+    std.sys.Net.close(move listener) ?? ()
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv const NO_TERMINAL: str = "{\"Id\":\"a\",\"Config\":{\"Tty\":false}}"
+
+test "the containers are asked for once, without changing anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, "[{\"Id\":\"a\",\"Names\":[\"/web\"],\"State\":\"running\"}]")])? }
+            let got = hemodock.docker.containers([path.clone()]) ?? []
+            assert got.len() == 1 && got[0].name == "web"
+            assert std.tasks.Task.join(move docker)? == ["GET /containers/json?all=1 HTTP/1.1"]
+        }
+    }
+}
+
+/// The lines of a log, with a `!` after the ones written as errors.
+priv fn log_of(path: str, stop: std.tasks.CancelToken) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let got: Vec<str> = []
+    try {
+        hemodock.docker.follow([path.clone()], "abc", 500, stop) { lines =>
+            for l in lines { got.push("${l.text}${if l.is_error { "!" } else { "" }}") }
+        }?
+    } catch { e => got.push(hemodock.docker.explain(e)), }
+    got
+}
+
+test "a log is followed until it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork {
+                let one = logged("\u{1}", "one")
+                // A frame may be cut anywhere, also in the middle of its first eight bytes.
+                let parts: Vec<str> = [ENDLESS.clone(), piece(one), piece(logged("\u{2}", "two")[0..5].clone()), piece(logged("\u{2}", "two")[5..one.len()].clone()), piece(logged("\u{1}", "three")), "0\r\n\r\n"]
+                serve(listener, [reply(200, NO_TERMINAL), Reply { parts }])?
+            }
+            assert log_of(path, std.tasks.scope_token()) == ["one", "two!", "three"]
+            assert std.tasks.Task.join(move docker)? == ["GET /containers/abc/json HTTP/1.1", "GET /containers/abc/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail=500 HTTP/1.1"]
+        }
+    }
+}
+
+test "a quiet log can be left at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, NO_TERMINAL), Reply { parts: [ENDLESS.clone(), piece(logged("\u{1}", "only"))], stays: true }])? }
+            let begin = std.sys.Clock.now()
+            let got = scope {
+                let stop = std.tasks.scope_token()
+                let later = fork {
+                    let _ = stop.wait_timeout(100_000_000)
+                    stop.cancel()
+                }
+                let got = log_of(path, stop)
+                std.tasks.Task.join_ok(move later)
+                got
+            }
+            let took = (std.sys.Clock.now() - begin) / 1_000_000
+            assert got == ["only"] && took >= 90 && took < 3_000
+            let _ = std.tasks.Task.join(move docker)?
+        }
+    }
+}
+
+/// What `follow` complains about when Docker gives `replies`.
+priv fn complaint(path: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    try {
+        hemodock.docker.follow([path.clone()], "abc", 5, stop.token()) { _ => () }?
+        ""
+    } catch { e => hemodock.docker.explain(e), }
+}
+
+test "every way Docker can let us down is told in words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gone = reply(404, "{\"message\":\"No such container: abc\"}")
+        let cases: Vec<(Vec<Reply>, str)> = [
+            ([gone.clone()], "Docker says: No such container: abc (404)"),
+            ([reply(200, NO_TERMINAL), gone.clone()], "Docker says: No such container: abc (404)"),
+            ([reply(500, "<html>")], "Docker says: no (500)"),
+            ([reply(200, "[]")], "Docker's answer about the container makes no sense."),
+            ([reply(200, NO_TERMINAL), Reply { parts: [ENDLESS.clone(), piece("this isn't a log at all"), "0\r\n\r\n"] }], "Docker's answer about the log makes no sense."),
+        ]
+        for (replies, want) in cases {
+            let path = new_path()
+            let listener = std.sys.Unix.listen(path, 8)?
+            defer hang_up(move listener, path)
+            scope {
+                let docker = fork { serve(listener, replies)? }
+                assert complaint(path) == want
+                let _ = std.tasks.Task.join(move docker)?
+            }
+        }
+        for broken in ["", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{", "nonsense\r\n\r\n"] {
+            let path = new_path()
+            let listener = std.sys.Unix.listen(path, 8)?
+            defer hang_up(move listener, path)
+            scope {
+                let docker = fork { serve(listener, [Reply { parts: [broken.clone()] }])? }
+                assert complaint(path) == "Lost the connection to Docker."
+                let _ = std.tasks.Task.join(move docker)?
+            }
+        }
+        assert complaint("/tmp/hemodock-nothing-here.sock") == "Docker isn't running. Start OrbStack, Docker Desktop or Colima."
+    }
+}
+
+test "Docker is looked for where it usually is" {
+    let home = "/Users/ada"
+    assert hemodock.docker.places("", home)? == ["/var/run/docker.sock", "/Users/ada/.orbstack/run/docker.sock", "/Users/ada/.docker/run/docker.sock", "/Users/ada/.colima/default/docker.sock"]
+    assert hemodock.docker.places("", "")? == ["/var/run/docker.sock"]
+    assert hemodock.docker.places("unix:///x/d.sock", home)? == ["/x/d.sock"]
+    let why = try { let _ = hemodock.docker.places("tcp://far:2375", home)?; "" } catch { e => hemodock.docker.explain(e), }
+    assert why == "DOCKER_HOST is tcp://far:2375, but only a Docker on this computer works (unix://...)."
+}
+
+test "the first Docker that answers is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, "[]")])? }
+            let got = try { "${hemodock.docker.containers(["/tmp/hemodock-nothing-here.sock", path.clone(), "/tmp/nor-here.sock"])?.len()}" } catch { e => hemodock.docker.explain(e), }
+            assert got == "0"
+            let _ = std.tasks.Task.join(move docker)
+        }
+    }
+}

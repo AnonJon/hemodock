@@ -1,0 +1,72 @@
+/// The tasks in the background. They read from Docker and send what they find to the window.
+namespace hemodock
+
+/// How long to wait before asking for the containers again.
+priv const PAUSE_NS: u64 = 2_000_000_000
+
+/// How many of a log's lines to begin with.
+priv const TAIL: u64 = 5_000
+
+/// The window's mailbox. The window sleeps until there's something to read on `bell`.
+pub fn tell(box: std.sync.Channel<News>, bell: std.os.Fd, move news: News) needs { std.sys.Net } {
+    // It's only refused once the window has closed.
+    if box.send(move news) is .Err(_) { return }
+    // A full pipe is fine: then the window has yet to wake up anyway.
+    let _ = (try std.sys.Net.send(bell, "!")).ok()
+}
+
+/// Asks for the containers again and again, until `stop`.
+pub fn watch(places: Vec<str>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while !stop.is_cancelled() {
+        let news = try { News.Containers(hemodock.docker.containers(places)?) } catch {
+            e => News.NoContainers { why: hemodock.docker.explain(e) },
+        }
+        tell(box, bell, move news)
+        let _ = stop.wait_timeout(PAUSE_NS)
+    }
+}
+
+/// Follows one log after another: a new job ends the one before it. Returns when `jobs` is closed.
+pub fn read_logs(places: Vec<str>, jobs: std.sync.Channel<Job>, box: std.sync.Channel<News>, bell: std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // Holds the job that ended the one before it.
+    let next = std.sync.Channel.new<Job>(1)
+    defer std.sync.Channel.release(move next)
+    pass_on(jobs, next)
+    loop {
+        let .Ok(job) = next.try_recv() else { return }
+        one_log(places, job, jobs, next, box, bell)
+    }
+}
+
+/// Follows `job`'s log until it ends and there's another job.
+priv fn one_log(places: Vec<str>, job: Job, jobs: std.sync.Channel<Job>, next: std.sync.Channel<Job>, box: std.sync.Channel<News>, bell: std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let later = fork {
+            pass_on(jobs, next)
+            stop.cancel()
+        }
+        let why = read_log(places, job, box, bell, stop)
+        if !stop.is_cancelled() { tell(box, bell, News.LogEnded { job: job.number, why }) }
+        std.tasks.Task.join_ok(move later)
+    }
+}
+
+/// Waits for a job and hands it to `next`. Hands over nothing once `jobs` is closed.
+priv fn pass_on(jobs: std.sync.Channel<Job>, next: std.sync.Channel<Job>) {
+    if (try jobs.recv()) is .Ok(job) { let _ = next.try_send(move job) }
+}
+
+/// Returns what went wrong, or nothing when the log just ended.
+priv fn read_log(places: Vec<str>, job: Job, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        hemodock.docker.follow(places, job.id, TAIL, stop) { lines =>
+            tell(box, bell, News.Lines { job: job.number, lines: lines.clone() })
+        }?
+        ""
+    } catch { e => hemodock.docker.explain(e), }
+}

@@ -1,0 +1,114 @@
+namespace hemodock.model_tests
+
+pub fn container(id: str, state: hemodock.docker.State) -> hemodock.docker.Container {
+    hemodock.docker.Container { id: id.clone(), name: "name-${id}", image: "image", state, status: "status", is_unhealthy: false, project: "", ports: [] }
+}
+
+pub fn lines(from: u64, to: u64) -> Vec<hemodock.docker.Line> {
+    [hemodock.docker.Line { at: "2026-12-24T09:00:00.00${1_000_000 + n}Z", text: "line ${n}", is_error: false } for n in from..to]
+}
+
+pub fn containers(ids: Vec<str>) -> hemodock.News { hemodock.News.Containers([container(id, .Running) for id in ids]) }
+
+test "the first container's log is read at once" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a", "b"]))
+    assert m.take_job() == .Some(hemodock.Job { number: 1, id: "a" }) && m.take_job() is .None
+    m.hear(containers(["a", "b"]))
+    assert m.take_job() is .None
+}
+
+test "picking another container starts its log from nothing, and late lines of the old one don't show" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a", "b"]))
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
+    m.change(hemodock.Msg.Open { line: 2 })
+    m.change(hemodock.Msg.Pick { id: "b" })
+    assert m.take_job() == .Some(hemodock.Job { number: 2, id: "b" }) && m.log.lines.len() == 0 && m.open is .None
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(5, 9) })
+    m.hear(hemodock.News.LogEnded { job: 1, why: "gone" })
+    assert m.log.lines.len() == 0 && !m.has_ended && m.log_trouble == ""
+    m.hear(hemodock.News.Lines { job: 2, lines: lines(0, 1) })
+    assert m.log.lines.len() == 1
+    m.change(hemodock.Msg.Pick { id: "b" })
+    assert m.take_job() is .None && m.log.lines.len() == 1
+}
+
+test "a search stays when another container is picked" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a", "b"]))
+    m.change(hemodock.Msg.Search { query: "3" })
+    m.change(hemodock.Msg.Pick { id: "b" })
+    m.hear(hemodock.News.Lines { job: 2, lines: lines(0, 20) })
+    assert m.log.len() == 2
+    m.change(hemodock.Msg.EscapeKey)
+    assert m.log.len() == 20
+}
+
+test "a container that was stopped and starts again goes on where its log was" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a"]))
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
+    m.hear(hemodock.News.LogEnded { job: 1, why: "" })
+    let _ = m.take_job()
+    m.hear(hemodock.News.Containers([container("a", .Exited)]))
+    assert m.take_job() is .None && hemodock.foot_text(m) == "5 lines   The log has ended."
+    m.hear(containers(["a"]))
+    assert m.take_job() == .Some(hemodock.Job { number: 2, id: "a" })
+    m.hear(hemodock.News.Lines { job: 2, lines: lines(0, 8) })
+    assert m.log.lines == lines(0, 8) && hemodock.foot_text(m) == "8 lines   Live"
+}
+
+test "what's on screen stays when Docker goes away, and it's told" {
+    let m = hemodock.Model {}
+    assert hemodock.nothing(m).0 == "Looking for Docker…"
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    assert hemodock.nothing(m) == ("No Docker", "Docker isn't running.")
+    m.hear(containers([]))
+    assert hemodock.nothing(m).0 == "No containers"
+    m.hear(containers(["a"]))
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    assert m.log.lines.len() == 5 && m.container() is .Some(_) && hemodock.foot_text(m) == "5 lines   Docker isn't running."
+    m.hear(containers(["b"]))
+    assert m.container() is .None && hemodock.nothing(m).0 == "This container is gone" && m.take_job() == .Some(hemodock.Job { number: 1, id: "a" })
+}
+
+test "the arrow keys stop at both ends of the list" {
+    let m = hemodock.Model {}
+    m.change(hemodock.Msg.Step { by: 1 })
+    m.hear(containers(["a", "b", "c"]))
+    for (by, want) in [(-1i64, "a"), (1i64, "b"), (1i64, "c"), (1i64, "c"), (-1i64, "b")] {
+        m.change(hemodock.Msg.Step { by })
+        assert m.picked == want
+    }
+}
+
+test "a line opens in full, and closes again" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a"]))
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 500) })
+    let whole = m.log.height
+    m.change(hemodock.Msg.Open { line: 7 })
+    assert m.open is .Some(l) && l.text == "line 7" && m.log.height == whole - hemodock.DETAIL
+    m.change(hemodock.Msg.Open { line: 7 })
+    assert m.open is .None && m.log.height == whole
+    m.change(hemodock.Msg.Open { line: 8 })
+    m.change(hemodock.Msg.Search { query: "9" })
+    m.change(hemodock.Msg.EscapeKey)
+    assert m.open is .None && m.log.query == "9"
+    m.change(hemodock.Msg.Open { line: 9_999 })
+    assert m.open is .None
+}
+
+test "the window's size decides how many lines are in view" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a"]))
+    m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 500) })
+    m.change(hemodock.Msg.Resize { width: 900.0, height: hemodock.HEAD + hemodock.FOOT + 180.0 })
+    assert m.log.rows().end - m.log.rows().first == 10
+    m.change(hemodock.Msg.Page { by: -1.0 })
+    assert m.log.rows().first == 481
+    m.change(hemodock.Msg.Resize { width: 900.0, height: 10.0 })
+    assert m.log.height == 0.0
+}

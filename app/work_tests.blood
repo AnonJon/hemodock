@@ -1,0 +1,96 @@
+/// The background tasks, with a pretend Docker on a real socket.
+namespace hemodock.work_tests
+
+priv const LIST: str = "[{\"Id\":\"a\",\"Names\":[\"/a\"],\"State\":\"running\"}]"
+
+/// Answers `times` requests. A log has one line, and then stays open, except the one of `short`.
+priv fn pretend(listener: std.os.Fd, times: u64) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..times {
+        let c = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let got = std.bytes.Bytes.with_capacity(4096)
+        while !(std.bytes.to_str(got.view_of()) ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(c, mut got, 4096)? == 0 { break }
+        }
+        let asked = std.bytes.to_str(got.view_of()) ?? ""
+        if asked.contains("/logs?") {
+            let who = if asked.contains("/short/") { "short" } else { "quiet" }
+            let line = "2026-12-24T09:00:00.000000000Z ${who}\n"
+            let frame = "\u{1}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}${std.text.from_scalar(line.len().to_u32())}${line}"
+            let digits = "0123456789abcdef"
+            let n = frame.len()
+            std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}\r\n${frame}\r\n")?
+            if who == "short" { std.sys.Net.send(c, "0\r\n\r\n")? } else { while (std.sys.Net.recv_upto(c, mut got, 4096) ?? 0) > 0 {} }
+        } else {
+            let body = if asked.contains("/containers/json") { LIST } else { "{\"Config\":{\"Tty\":false}}" }
+            std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+        }
+    }
+}
+
+/// The next news in words, or `nothing` after a while.
+priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
+    match box.recv_timeout(5_000_000_000) {
+        .Ok(.Containers(all)) => "containers ${all.len()}",
+        .Ok(.NoContainers { why }) => why.clone(),
+        .Ok(.Lines { job, lines }) => "job ${job}: ${lines[0].text}",
+        .Ok(.LogEnded { job, why }) => "job ${job} ended${why}",
+        .Err(_) => "nothing",
+    }
+}
+
+test "a new job ends the one before it, however quiet its log is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "/tmp/hemodock-app-${std.sys.Clock.now()}.sock"
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Fs.remove(path) ?? () }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(64)
+        defer std.sync.Channel.release(move box)
+        let jobs = std.sync.Channel.new<hemodock.Job>(0)
+        defer std.sync.Channel.release(move jobs)
+        scope {
+            let docker = fork { pretend(listener, 4)? }
+            let reader = fork { hemodock.read_logs([path.clone()], jobs, box, bell) }
+            // Every job asks about the container and then for its log.
+            let _ = jobs.try_send(hemodock.Job { number: 1, id: "quiet" })
+            assert next(box) == "job 1: quiet"
+            let _ = jobs.try_send(hemodock.Job { number: 2, id: "short" })
+            assert next(box) == "job 2: short"
+            assert next(box) == "job 2 ended"
+            let heard = std.bytes.Bytes.with_capacity(16)
+            assert (std.sys.Net.recv_upto(ear, mut heard, 16) ?? 0) == 3u64
+            jobs.close()
+            box.close()
+            std.tasks.Task.join_ok(move reader)
+            let _ = std.tasks.Task.join(move docker)
+        }
+    }
+}
+
+test "the containers are asked for again and again, also when Docker isn't there at first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "/tmp/hemodock-app-${std.sys.Clock.now()}.sock"
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(64)
+        defer std.sync.Channel.release(move box)
+        scope {
+            let stop = std.tasks.scope_token()
+            let watcher = fork { hemodock.watch([path.clone()], box, bell, stop) }
+            assert next(box).starts_with("Docker isn't running.")
+            let listener = std.sys.Unix.listen(path, 8) ?? { std.tasks.Task.join_ok(move watcher); return }
+            let docker = fork { pretend(listener, 1)? }
+            assert next(box) == "containers 1"
+            stop.cancel()
+            std.tasks.Task.join_ok(move watcher)
+            let _ = std.tasks.Task.join(move docker)
+            std.sys.Net.close(move listener) ?? ()
+        }
+        std.sys.Fs.remove(path) ?? ()
+    }
+}

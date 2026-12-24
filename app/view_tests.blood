@@ -1,0 +1,140 @@
+/// These use the window as a person would, without opening one.
+namespace hemodock.view_tests
+
+priv struct Screen {
+    scene: ui.Scene<hemodock.Msg>
+    m: hemodock.Model
+}
+
+priv fn on(mut m: hemodock.Model, move msg: hemodock.Msg, move cmds: ui.Cmds<hemodock.Msg>) -> ui.Cmds<hemodock.Msg> {
+    if msg is .FindKey { cmds.focus(hemodock.find_field()) }
+    m.change(msg)
+    cmds
+}
+
+priv fn open(m: hemodock.Model) -> Screen {
+    let s = Screen { scene: ui.Scene.open<hemodock.Msg>(256, m.width, m.height), m: m.clone() }
+    s.scene.prefer(.Instant)
+    s.m.change(hemodock.Msg.Resize { width: m.width, height: m.height })
+    s.look()
+    s
+}
+
+priv fn Screen.look(mut s: Screen) {
+    let shell = ui.FakeShell {}
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.m, mut shell, ui.OutlineText {}, hemodock.draw)
+}
+
+priv fn Screen.do_(mut s: Screen, what: ui.Input) {
+    s.scene.input_with(mut s.m, what, hemodock.draw, on)
+    s.look()
+}
+
+priv fn Screen.click(mut s: Screen, id: ui.Id) {
+    let r = s.scene.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0
+    let (x, y) = (r.x + 3.0, r.y + r.h / 2.0)
+    s.do_(.Move { x, y })
+    s.do_(.Down { x, y })
+    s.do_(.Up { x, y })
+}
+
+/// Everything on screen that a screen reader would read out.
+priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.bytes).contains(words) }
+
+priv fn area() -> ui.Id { ui.Id.root().child("window").child("main") }
+
+priv fn entry(id: str) -> ui.Id { ui.Id.root().child("window").child("side").child("list").child(id) }
+
+priv fn lines(n: u64) -> Vec<hemodock.docker.Line> {
+    [hemodock.docker.Line { at: "2026-12-24T09:00:00.00${1_000_000 + i}Z", text: "line ${i}", is_error: i % 2 == 1 } for i in 0..n]
+}
+
+priv fn some() -> hemodock.Model {
+    let m = hemodock.demo_model()
+    m.log = hemodock.Log {}
+    m.hear(hemodock.News.Lines { job: m.job, lines: lines(1000) })
+    m
+}
+
+test "the window shows the containers, the picked one and its newest lines" {
+    let s = open(some())
+    for words in ["Hemodock", "5 running, 1 stopped", "shop-web-1", "shop-mail-1", "old-experiment", "Stopped", "localhost:8080", "Up 3 days", "line 999", "1,000 lines   Live"] { assert s.says(words) }
+    assert !s.says("line 100") && !s.says("Go to the newest line")
+}
+
+test "a click on a container shows its log" {
+    let s = open(some())
+    s.click(entry("3"))
+    assert s.m.picked == "3" && s.m.take_job() is .Some(job) && job.id == "3"
+    assert s.says("localhost:5432") && s.says("Nothing in this log yet.")
+}
+
+test "the wheel scrolls the log, and a click goes back to the newest line" {
+    let s = open(some())
+    let r = s.scene.rect_of(area().child("body")) ?? ui.Rect.zero()
+    s.do_(.Wheel { x: r.x + 50.0, y: r.y + 50.0, dy: -1800.0 })
+    assert !s.m.log.is_following && !s.says("line 999") && s.says("line 899")
+    s.click(area().child("foot").child("end"))
+    assert s.m.log.is_following && s.says("line 999")
+}
+
+test "typing in the search field shows only the lines that match" {
+    let s = open(some())
+    s.do_(.Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+    assert s.scene.focused() == hemodock.find_field()
+    s.do_(.Commit { text: "LINE 77" })
+    assert s.m.log.query == "LINE 77" && s.m.log.len() == 11 && s.says("11 of 1,000 lines") && s.says("line 77") && !s.says("999")
+    let row = area().child("body").child("rows").index(0)
+    assert s.scene.rect_of(row.child("b")) is .Some(r) && r.w > 0.0 && r.w < 100.0
+    s.do_(.Commit { text: "x" })
+    assert s.says("No line has “LINE 77x” in it.")
+    s.do_(.Key { key: .Escape })
+    assert s.m.log.query == "" && s.says("line 999")
+}
+
+test "a click on a line shows all of it" {
+    let m = some()
+    let long = "${"word ".repeat(100)}end"
+    m.hear(hemodock.News.Lines { job: m.job, lines: [hemodock.docker.Line { at: "2026-12-24T10:11:12.000000000Z", text: long.clone(), is_error: true }] })
+    let s = open(m)
+    assert !s.says("end")
+    let last = s.m.log.rows()
+    s.click(area().child("body").child("rows").index(last.end - last.first - 1))
+    assert s.says(long) && s.says("2026-12-24  10:11:12.000000000 UTC  error output")
+    s.do_(.Key { key: .Escape })
+    assert !s.says("end")
+}
+
+test "without Docker, it says what to do" {
+    let m = hemodock.Model {}
+    assert open(m).says("Looking for Docker…")
+    m.hear(hemodock.News.NoContainers { why: hemodock.docker.explain(.NotRunning) })
+    let s = open(m)
+    assert s.says("No Docker") && s.says("Start OrbStack, Docker Desktop or Colima.") && s.says("Can't reach Docker")
+}
+
+test "a very small window doesn't break anything" {
+    for (width, height) in [(1.0f32, 1.0f32), (310.0f32, 100.0f32), (100.0f32, 900.0f32)] {
+        let m = some()
+        m.change(hemodock.Msg.Resize { width, height })
+        assert open(m).m.log.lines.len() == 1000
+    }
+}
+
+test "texts are cut at whole letters" {
+    for (text, n, want) in [("hello", 5u64, "hello"), ("hello", 4u64, "hell…"), ("öäü", 2u64, "öä…"), ("", 0u64, ""), ("a", 0u64, "…")] { assert hemodock.cut(text, n) == want }
+    for (n, want) in [(0u64, "0"), (999u64, "999"), (1000u64, "1,000"), (1234567u64, "1,234,567")] { assert hemodock.commas(n) == want }
+    assert hemodock.around("An ERROR here", "error") == ("An ", "ERROR", " here") && hemodock.around("fine", "error") == ("fine", "", "")
+}
+
+test "the dot tells how a container is doing, and a stopped one isn't unhealthy" {
+    let c = hemodock.docker.Container { id: "a", name: "a", image: "a", state: .Running, status: "", is_unhealthy: true, project: "", ports: [] }
+    assert hemodock.health(c).1 == "Unhealthy"
+    c.state = .Exited
+    assert hemodock.health(c).1 == "Stopped"
+    c.is_unhealthy = false
+    c.state = .Running
+    assert hemodock.health(c).1 == "Running"
+}

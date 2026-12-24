@@ -1,0 +1,152 @@
+/// What the window knows, and what happens when something changes. Nothing here talks to Docker or draws.
+namespace hemodock
+
+/// What the background tasks found out.
+pub enum News {
+    /// The containers there are now.
+    Containers(Vec<hemodock.docker.Container>)
+    /// They can't be read.
+    NoContainers { why: str }
+    /// More of the log that job `job` follows.
+    Lines { job: u64, lines: Vec<hemodock.docker.Line> }
+    /// That log ended. `why` is empty when nothing went wrong.
+    LogEnded { job: u64, why: str }
+}
+
+/// A log to follow.
+@derive(std.Eq, std.Show)
+pub struct Job {
+    number: u64
+    id: str
+}
+
+pub enum Msg {
+    /// There's news to pick up.
+    News
+    Resize { width: f32, height: f32 }
+    Pick { id: str }
+    /// The container `by` places further in the list.
+    Step { by: i64 }
+    Search { query: str }
+    FindKey
+    EscapeKey
+    Scroll { dy: f32 }
+    Page { by: f32 }
+    ToEnd
+    /// Shows all of line `line`, or hides it again.
+    Open { line: u64 }
+}
+
+pub struct Model {
+    containers: Vec<hemodock.docker.Container> = []
+    /// Docker has answered, or refused, at least once.
+    has_looked: bool = false
+    /// Why the containers can't be read, or empty.
+    trouble: str = ""
+    /// The container whose log is shown, or empty.
+    picked: str = ""
+    log: Log = Log {}
+    /// The number of the job that reads it.
+    job: u64 = 0
+    has_ended: bool = false
+    log_trouble: str = ""
+    /// The line shown in full.
+    open: Option<hemodock.docker.Line> = .None
+    width: f32 = 1100.0
+    height: f32 = 700.0
+    /// The next log to follow, until someone takes it.
+    todo: Option<Job> = .None
+}
+
+/// Heights in points, which the window and the scrolling have to agree on.
+pub const HEAD: f32 = 96.0
+pub const FOOT: f32 = 30.0
+pub const DETAIL: f32 = 150.0
+pub const SIDE: f32 = 300.0
+
+/// The picked container, when it's still there.
+pub fn Model.container(m: Model) -> Option<hemodock.docker.Container> { m.containers.find { c => c.id == m.picked } }
+
+pub fn Model.take_job(mut m: Model) -> Option<Job> {
+    let job = m.todo.clone()
+    m.todo = .None
+    job
+}
+
+priv fn Model.fit(mut m: Model) { m.log.resize(m.height - HEAD - FOOT - if m.open is .Some(_) { DETAIL } else { 0.0 }) }
+
+priv fn Model.start(mut m: Model) {
+    m.job += 1
+    m.has_ended = false
+    m.log_trouble = ""
+    m.todo = .Some(Job { number: m.job, id: m.picked.clone() })
+}
+
+priv fn Model.pick(mut m: Model, id: str) {
+    if id == m.picked { return }
+    let query = m.log.query.clone()
+    m.picked = id.clone()
+    m.open = .None
+    m.log = Log {}
+    m.log.search(query)
+    m.fit()
+    m.start()
+}
+
+pub fn Model.hear(mut m: Model, news: News) {
+    match news {
+        .Containers(all) => {
+            m.has_looked = true
+            m.trouble = ""
+            m.containers = all.clone()
+            if m.picked == "" && all.len() > 0 { m.pick(all[0].id) }
+            // It was stopped, or Docker was, and now it's back.
+            if m.has_ended && m.container() is .Some(c) && c.state is .Running | .Paused {
+                m.log.read_again()
+                m.start()
+            }
+        },
+        .NoContainers { why } => {
+            m.has_looked = true
+            m.trouble = why.clone()
+        },
+        .Lines { job, lines } => if job == m.job { m.log.add(lines) },
+        .LogEnded { job, why } => if job == m.job {
+            m.has_ended = true
+            m.log_trouble = why.clone()
+        },
+    }
+}
+
+pub fn Model.change(mut m: Model, msg: Msg) {
+    match msg {
+        .News | .FindKey => (),
+        .Resize { width, height } => {
+            m.width = width
+            m.height = height
+            m.fit()
+        },
+        .Pick { id } => m.pick(id),
+        .Step { by } => {
+            if m.containers.len() == 0 { return }
+            let at = (m.containers.find_index { c => c.id == m.picked } ?? 0).to_i64() + by
+            let last = m.containers.len().to_i64() - 1
+            m.pick(m.containers[std.num.max(0i64, std.num.min(at, last)).to_u64()].id.clone())
+        },
+        .Search { query } => m.log.search(query),
+        .EscapeKey => if m.open is .Some(_) {
+            m.open = .None
+            m.fit()
+        } else {
+            m.log.search("")
+        },
+        .Scroll { dy } => m.log.scroll(dy),
+        .Page { by } => m.log.scroll(by * std.num.max(ROW, m.log.height - ROW)),
+        .ToEnd => m.log.to_end(),
+        .Open { line } => {
+            let clicked = (try m.log.lines.get(line)).ok()
+            m.open = if clicked == m.open { .None } else { clicked }
+            m.fit()
+        },
+    }
+}

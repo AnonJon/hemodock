@@ -1,0 +1,92 @@
+/// The containers, as Docker lists them.
+namespace hemodock.docker
+
+/// What a container is doing.
+@derive(Copy, std.Eq, std.Show)
+pub enum State { Running, Paused, Restarting, Created, Exited, Dead, Unknown }
+
+/// A port that this computer passes on to a container.
+@derive(Copy, std.Eq, std.Show)
+pub struct Port {
+    pub outside: u16
+    pub inside: u16
+}
+
+/// One container.
+@derive(std.Eq, std.Show)
+pub struct Container {
+    pub id: str
+    pub name: str
+    pub image: str
+    pub state: State
+    /// Docker's own words, such as `Up 8 days (healthy)`.
+    pub status: str
+    pub is_unhealthy: bool
+    /// The Compose project it belongs to, or empty.
+    pub project: str
+    pub ports: Vec<Port>
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawPort {
+    private_port: u16 = 0
+    public_port: u16 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawContainer {
+    id: str
+    @std.Json(omit_empty: true) names: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) image: str = ""
+    @std.Json(omit_empty: true) state: str = ""
+    @std.Json(omit_empty: true) status: str = ""
+    @std.Json(omit_empty: true) ports: Option<Vec<RawPort>> = .None
+    @std.Json(omit_empty: true) labels: Option<Map<str, str>> = .None
+}
+
+/// Reads Docker's answer to `GET /containers/json`: the running ones first, then by project and name.
+pub fn read_containers(text: str) -> Vec<Container> fails { Trouble } {
+    let raw = try { std.json.decode<Vec<RawContainer>>(text)? } catch { _ => fail Trouble.Unreadable { what: "the list of containers" }, }
+    let all: Vec<Container> = []
+    for r in raw { all.push(container(r)) }
+    all.sort_by { a, b => order(a).cmp(order(b)) }
+    all
+}
+
+priv fn order(c: Container) -> str { "${if is_up(c.state) { "0" } else { "1" }}\n${if c.project == "" { "\u{7f}" } else { c.project }}\n${c.name}\n${c.id}" }
+
+/// It has a program in it that runs, or that will go on.
+pub fn is_up(s: State) -> bool { s is .Running | .Paused | .Restarting }
+
+priv fn container(r: RawContainer) -> Container {
+    let names = r.names ?? []
+    let ports: Vec<Port> = []
+    for p in r.ports ?? [] {
+        let port = Port { outside: p.public_port, inside: p.private_port }
+        // Docker lists a port twice when it answers on both kinds of internet address.
+        if port.outside != 0 && !ports.contains(port) { ports.push(port) }
+    }
+    // Docker gives them in another order every time.
+    ports.sort_by { a, b => a.outside.cmp(b.outside) }
+    Container {
+        id: r.id.clone()
+        name: if names.len() == 0 { short(r.id) } else if names[0].starts_with("/") { names[0][1..names[0].len()].clone() } else { names[0].clone() }
+        image: image_name(r.image)
+        state: match r.state { "running" => .Running, "paused" => .Paused, "restarting" => .Restarting, "created" => .Created, "exited" => .Exited, "dead" => .Dead, _ => .Unknown }
+        status: r.status.clone()
+        is_unhealthy: r.status.contains("(unhealthy)")
+        project: (r.labels ?? Map.new()).get("com.docker.compose.project") ?? ""
+        ports
+    }
+}
+
+/// An image's name without the long number that says exactly which one it is.
+priv fn image_name(image: str) -> str {
+    if image.starts_with("sha256:") { return "unnamed image ${short(image[7..image.len()].clone())}" }
+    let at = image.find("@") ?? image.len()
+    image[0..at].clone()
+}
+
+priv fn short(id: str) -> str { if id.len() > 12 { id[0..12].clone() } else { id.clone() } }

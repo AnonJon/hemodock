@@ -1,0 +1,130 @@
+/// `hemodock`: a small window for Docker.
+namespace hemodock
+
+@derive(Copy, std.Eq)
+enum Window { Main }
+
+/// How many batches of news the window reads before it draws again.
+priv const AT_ONCE: u64 = 64
+
+priv const HELP: str = "Usage: hemodock [--demo]
+
+Shows the containers on this computer and their logs. It can't change them.
+
+  --demo   shows made-up containers, without Docker
+  --help   shows this
+
+It looks for Docker where OrbStack, Docker Desktop and Colima put it, or where DOCKER_HOST says."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let is_demo = false
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(a) {
+            i += 1
+            match a {
+                "--demo" => is_demo = true,
+                "--help" | "-h" => {
+                    std.sys.Stdio.eprintln(HELP)
+                    return 0
+                },
+                _ => (),
+            }
+        }
+        if is_demo { return show_demo() }
+        let places = try { hemodock.docker.places(std.sys.Env.var("DOCKER_HOST") ?? "", std.sys.Env.var("HOME") ?? "")? } catch {
+            e => {
+                std.sys.Stdio.eprintln(hemodock.docker.explain(e))
+                return 1
+            },
+        }
+        try { show(places)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("hemodock: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
+
+priv fn show(places: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+    let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+    defer { std.sys.Net.close(move ear) ?? () }
+    defer { std.sys.Net.close(move bell) ?? () }
+    let box = std.sync.Channel.new<News>(AT_ONCE)
+    defer std.sync.Channel.release(move box)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    scope {
+        let stop = std.tasks.scope_token()
+        let watcher = fork { watch(places, box, bell, stop) }
+        let reader = fork { read_logs(places, jobs, box, bell) }
+        run(box, jobs, ear)
+        // Everyone who waits for the window has to hear that it's gone.
+        jobs.close()
+        box.close()
+        stop.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move reader)
+    }
+    0
+}
+
+priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, ear: std.os.Fd) needs { std.sys.Net, ui.WindowHost } {
+    let r = ui.app.Runner.open<Window, Msg>()
+    defer r.close()
+    let m = Model {}
+    let heard = std.bytes.Bytes.with_capacity(256)
+    loop {
+        let goes_on = r.next(mut m,
+            |m, mut sh| {
+                declare(m, mut sh)
+                sh.fd(std.os.Fd.borrow(ear).raw_fd(), Msg.News)
+            },
+            |_, m, mut v| { draw(m, mut v) },
+            |mut m, move msg, mut cmds| {
+                if msg is .News {
+                    heard.clear()
+                    let _ = (try std.sys.Net.recv_upto(ear, mut heard, 256)).ok()
+                    for _ in 0..AT_ONCE {
+                        let .Ok(news) = box.try_recv() else { break }
+                        m.hear(news)
+                    }
+                    // There may be more than was read just now.
+                    if box.len() > 0 { cmds.after(std.time.millis(1), Msg.News) }
+                }
+                change(mut m, msg, mut cmds)
+                if m.take_job() is .Some(job) { let _ = jobs.try_send(move job) }
+            })
+        if !goes_on { return }
+    }
+}
+
+priv fn declare(m: Model, mut sh: ui.app.Shell<Window, Msg>) {
+    sh.window(.Main, "Hemodock", 1100.0, 700.0)
+    sh.on_change { w => Msg.Resize { width: w.w, height: w.h } }
+}
+
+priv fn change(mut m: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .FindKey { cmds.focus(find_field()) }
+    m.change(msg)
+}
+
+/// Where the search field is in the window.
+pub fn find_field() -> ui.Id { ui.Id.root().child("window").child("main").child("head").child("find") }
+
+priv fn show_demo() -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<Window, Msg>()
+    defer r.close()
+    let m = demo_model()
+    loop {
+        let goes_on = r.next(mut m,
+            |m, mut sh| { declare(m, mut sh) },
+            |_, m, mut v| { draw(m, mut v) },
+            |mut m, move msg, mut cmds| {
+                change(mut m, msg, mut cmds)
+                if m.take_job() is .Some(job) { demo_log(mut m, job) }
+            })
+        if !goes_on { return 0 }
+    }
+}
