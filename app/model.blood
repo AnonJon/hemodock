@@ -11,6 +11,27 @@ pub enum News {
     Lines { job: u64, lines: Vec<hemodock.docker.Line> }
     /// That log ended. `why` is empty when nothing went wrong.
     LogEnded { job: u64, why: str }
+    /// What the containers use now.
+    Uses(Vec<Use>)
+    /// Something that was asked for is done, or not. `why` is empty when nothing went wrong.
+    Done { id: str, why: str }
+}
+
+/// How much of the computer one container uses.
+@derive(std.Eq, std.Show)
+pub struct Use {
+    id: str
+    /// In percent of one processor. Nothing until there's something to compare with.
+    cpu: Option<f64>
+    /// In bytes.
+    memory: u64
+}
+
+/// Something to do to a container.
+@derive(std.Eq, std.Show)
+pub struct Order {
+    id: str
+    action: hemodock.docker.Action
 }
 
 /// A log to follow.
@@ -35,6 +56,11 @@ pub enum Msg {
     ToEnd
     /// Shows all of line `line`, or hides it again.
     Open { line: u64 }
+    /// Does it at once, except that deleting asks first.
+    Do { id: str, action: hemodock.docker.Action }
+    /// The answers to that question.
+    Delete { id: str }
+    Keep
 }
 
 pub struct Model {
@@ -56,10 +82,19 @@ pub struct Model {
     height: f32 = 700.0
     /// The next log to follow, until someone takes it.
     todo: Option<Job> = .None
+    uses: Vec<Use> = []
+    /// What's being done right now, at most one thing per container.
+    doing: Vec<Order> = []
+    /// The next thing to do, until someone takes it.
+    order: Option<Order> = .None
+    /// The container that the window asks about before deleting it, or empty.
+    asks_about: str = ""
+    /// What went wrong with the last thing done to the picked container, or empty.
+    refusal: str = ""
 }
 
 /// Heights in points, which the window and the scrolling have to agree on.
-pub const HEAD: f32 = 96.0
+pub const HEAD: f32 = 124.0
 pub const FOOT: f32 = 30.0
 pub const DETAIL: f32 = 150.0
 pub const SIDE: f32 = 300.0
@@ -71,6 +106,38 @@ pub fn Model.take_job(mut m: Model) -> Option<Job> {
     let job = m.todo.clone()
     m.todo = .None
     job
+}
+
+pub fn Model.take_order(mut m: Model) -> Option<Order> {
+    let order = m.order.clone()
+    m.order = .None
+    order
+}
+
+/// What's being done to container `id`.
+pub fn Model.doing_to(m: Model, id: str) -> Option<hemodock.docker.Action> {
+    let .Some(o) = m.doing.find { o => o.id == id } else { return .None }
+    .Some(o.action)
+}
+
+/// What a running container uses, when that's known.
+pub fn Model.use_of(m: Model, c: hemodock.docker.Container) -> Option<Use> {
+    if hemodock.docker.is_up(c.state) { m.uses.find { u => u.id == c.id } } else { .None }
+}
+
+/// What can be done to container `id` now.
+pub fn Model.actions(m: Model, id: str) -> Vec<hemodock.docker.Action> {
+    if m.doing_to(id) is .Some(_) { return [] }
+    let .Some(c) = m.containers.find { c => c.id == id } else { return [] }
+    hemodock.docker.actions(c.state)
+}
+
+priv fn Model.do_(mut m: Model, id: str, action: hemodock.docker.Action) {
+    // The container may have changed since the button was drawn.
+    if !m.actions(id).contains(action) { return }
+    m.refusal = ""
+    m.doing.push(Order { id: id.clone(), action })
+    m.order = .Some(Order { id: id.clone(), action })
 }
 
 priv fn Model.fit(mut m: Model) { m.log.resize(m.height - HEAD - FOOT - if m.open is .Some(_) { DETAIL } else { 0.0 }) }
@@ -87,6 +154,8 @@ priv fn Model.pick(mut m: Model, id: str) {
     let query = m.log.query.clone()
     m.picked = id.clone()
     m.open = .None
+    m.asks_about = ""
+    m.refusal = ""
     m.log = Log {}
     m.log.search(query)
     m.fit()
@@ -99,6 +168,7 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.has_looked = true
             m.trouble = ""
             m.containers = all.clone()
+            if !m.actions(m.asks_about).contains(.Delete) { m.asks_about = "" }
             if m.picked == "" && all.len() > 0 { m.pick(all[0].id) }
             // It was stopped, or Docker was, and now it's back.
             if m.has_ended && m.container() is .Some(c) && c.state is .Running | .Paused {
@@ -114,6 +184,11 @@ pub fn Model.hear(mut m: Model, news: News) {
         .LogEnded { job, why } => if job == m.job {
             m.has_ended = true
             m.log_trouble = why.clone()
+        },
+        .Uses(all) => m.uses = all.clone(),
+        .Done { id, why } => {
+            m.doing.retain { o => o.id != id }
+            if id == m.picked { m.refusal = why.clone() }
         },
     }
 }
@@ -134,7 +209,20 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.pick(m.containers[std.num.max(0i64, std.num.min(at, last)).to_u64()].id.clone())
         },
         .Search { query } => m.log.search(query),
-        .EscapeKey => if m.open is .Some(_) {
+        .Do { id, action } => if action is .Delete {
+            if m.actions(id).contains(.Delete) { m.asks_about = id.clone() }
+        } else {
+            m.do_(id, action)
+        },
+        .Delete { id } => {
+            // Only what the question was about.
+            if id != "" && id == m.asks_about { m.do_(id, .Delete) }
+            m.asks_about = ""
+        },
+        .Keep => m.asks_about = "",
+        .EscapeKey => if m.asks_about != "" {
+            m.asks_about = ""
+        } else if m.open is .Some(_) {
             m.open = .None
             m.fit()
         } else {

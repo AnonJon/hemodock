@@ -1,4 +1,4 @@
-/// `docker` is `hemodock.docker`, which reads from Docker and knows nothing about windows. `app` is the window.
+/// `docker` is `hemodock.docker`, which talks to Docker and knows nothing about windows. `app` is the window.
 Workspace {
     members: ["docker", "app"]
     grants: [

@@ -1,0 +1,72 @@
+/// How much of the computer a container uses.
+namespace hemodock.docker
+
+/// What Docker's counters said at one moment.
+@derive(Copy, std.Eq, std.Show)
+pub struct Sample {
+    /// How long the container has kept processors busy, in nanoseconds.
+    pub busy: u64
+    /// The same for everything on the computer, plus the time its processors had nothing to do.
+    pub total: u64
+    pub processors: u64
+    /// In bytes.
+    pub memory: u64
+}
+
+@derive(Copy, std.Json)
+struct RawBusy { @std.Json(omit_empty: true) total_usage: Option<u64> = .None }
+
+@derive(Copy, std.Json)
+struct RawCpu {
+    @std.Json(omit_empty: true) cpu_usage: Option<RawBusy> = .None
+    @std.Json(omit_empty: true) system_cpu_usage: Option<u64> = .None
+    @std.Json(omit_empty: true) online_cpus: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+struct RawParts {
+    @std.Json(omit_empty: true) inactive_file: Option<u64> = .None
+    @std.Json(omit_empty: true) total_inactive_file: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+struct RawMemory {
+    @std.Json(omit_empty: true) usage: Option<u64> = .None
+    @std.Json(omit_empty: true) stats: Option<RawParts> = .None
+}
+
+@derive(std.Json)
+struct RawStats {
+    @std.Json(omit_empty: true) cpu_stats: Option<RawCpu> = .None
+    @std.Json(omit_empty: true) memory_stats: Option<RawMemory> = .None
+}
+
+/// Reads Docker's answer to `GET /containers/{id}/stats`.
+pub fn read_sample(text: str) -> Sample fails { Trouble } {
+    let raw = try { std.json.decode<RawStats>(text)? } catch { _ => fail Trouble.Unreadable { what: "what a container uses" }, }
+    let cpu = raw.cpu_stats ?? RawCpu {}
+    let memory = raw.memory_stats ?? RawMemory {}
+    let parts = memory.stats ?? RawParts {}
+    let used = memory.usage ?? 0
+    // Files that Linux only keeps in memory because there's room don't count. The second name is the older one.
+    let spare = parts.inactive_file ?? parts.total_inactive_file ?? 0
+    Sample {
+        busy: (cpu.cpu_usage ?? RawBusy {}).total_usage ?? 0
+        total: cpu.system_cpu_usage ?? 0
+        processors: std.num.max(1u64, cpu.online_cpus ?? 1)
+        memory: if spare < used { used - spare } else { used }
+    }
+}
+
+/// How busy a container was between two samples, in percent of one processor: 200 means that it kept two busy.
+/// Nothing when that can't be told, such as after a restart, when its counter begins at 0 again.
+pub fn percent(before: Sample, now: Sample) -> Option<f64> {
+    if now.busy < before.busy || now.total <= before.total { return .None }
+    .Some((now.busy - before.busy).to_f64() / (now.total - before.total).to_f64() * now.processors.to_f64() * 100.0)
+}
+
+/// What container `id` uses right now. This is quick: it doesn't wait for a second sample.
+pub fn sample(places: Vec<str>, id: str, stop: std.tasks.CancelToken) -> Sample
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    read_sample(whole(places, "/containers/${id}/stats?stream=0&one-shot=1", "what a container uses", stop)?)?
+}

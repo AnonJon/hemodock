@@ -18,8 +18,30 @@ pub fn demo_model() -> Model {
         made_up("5", "cache", "redis:8", .Paused, "Up 2 hours (Paused)", "", [6379]),
         made_up("6", "old-experiment", "python:3.13", .Exited, "Exited (0) 2 months ago", "", []),
     ]))
+    m.hear(News.Uses([
+        Use { id: "1", cpu: .Some(2.4), memory: 84_000_000 },
+        Use { id: "2", cpu: .Some(17.0), memory: 212_000_000 },
+        Use { id: "3", cpu: .Some(0.6), memory: 1_430_000_000 },
+        Use { id: "4", cpu: .Some(0.0), memory: 21_000_000 },
+        Use { id: "5", cpu: .Some(0.0), memory: 9_000_000 },
+    ]))
     if m.take_job() is .Some(job) { demo_log(mut m, job) }
     m
+}
+
+/// Does it to a made-up container, at once.
+pub fn demo_act(mut m: Model, order: Order) {
+    let all = m.containers.clone()
+    if order.action is .Delete { all.retain { c => c.id != order.id } }
+    for c in mut all {
+        if c.id != order.id { continue }
+        let (state, status) = if order.action is .Stop { (hemodock.docker.State.Exited, "Exited (0) just now") } else { (hemodock.docker.State.Running, "Up a moment") }
+        c.state = state
+        c.status = status
+        c.is_unhealthy = false
+    }
+    m.hear(News.Containers(move all))
+    m.hear(News.Done { id: order.id.clone(), why: "" })
 }
 
 /// A log for one of them.

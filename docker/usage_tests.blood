@@ -1,0 +1,25 @@
+namespace hemodock.docker.usage_tests
+
+priv fn at(busy: u64, total: u64) -> hemodock.docker.Sample { hemodock.docker.Sample { busy, total, processors: 4, memory: 0 } }
+
+test "Docker's counters are read, and spare files don't count as memory" {
+    let new = r#"{"id":"a","cpu_stats":{"cpu_usage":{"total_usage":7,"usage_in_usermode":1},"system_cpu_usage":100,"online_cpus":10},"memory_stats":{"usage":1000,"stats":{"inactive_file":300,"file":5},"limit":9}}"#
+    assert hemodock.docker.read_sample(new)? == hemodock.docker.Sample { busy: 7, total: 100, processors: 10, memory: 700 }
+    assert hemodock.docker.read_sample(r#"{"memory_stats":{"usage":1000,"stats":{"total_inactive_file":400}}}"#)?.memory == 600
+    assert hemodock.docker.read_sample(r#"{"memory_stats":{"usage":1000,"stats":{"inactive_file":2000}}}"#)?.memory == 1000
+}
+
+test "a container that just stopped has no numbers" {
+    let none = hemodock.docker.Sample { busy: 0, total: 0, processors: 1, memory: 0 }
+    for text in ["{}", r#"{"cpu_stats":{"cpu_usage":{"total_usage":0}},"memory_stats":{}}"#, r#"{"cpu_stats":null,"memory_stats":null}"#] { assert hemodock.docker.read_sample(text)? == none }
+    let why = try { let _ = hemodock.docker.read_sample("nonsense")?; "" } catch { e => hemodock.docker.explain(e), }
+    assert why == "Docker's answer about what a container uses makes no sense."
+}
+
+test "percent is of one processor" {
+    for (busy, total, want) in [(0u64, 400u64, 0.0f64), (100u64, 400u64, 100.0f64), (400u64, 400u64, 400.0f64), (1u64, 400u64, 1.0f64)] {
+        assert hemodock.docker.percent(at(50, 1000), at(50 + busy, 1000 + total)) == .Some(want)
+    }
+    assert hemodock.docker.percent(at(50, 1000), at(10, 1400)) is .None
+    assert hemodock.docker.percent(at(50, 1000), at(50, 1000)) is .None
+}

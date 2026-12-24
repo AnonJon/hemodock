@@ -1,4 +1,4 @@
-/// The tasks in the background. They read from Docker and send what they find to the window.
+/// The tasks in the background. They talk to Docker and tell the window what they find.
 namespace hemodock
 
 /// How long to wait before asking for the containers again.
@@ -15,15 +15,62 @@ pub fn tell(box: std.sync.Channel<News>, bell: std.os.Fd, move news: News) needs
     let _ = (try std.sys.Net.send(bell, "!")).ok()
 }
 
-/// Asks for the containers again and again, until `stop`.
+/// Asks for the containers and what they use again and again, until `stop`.
 pub fn watch(places: Vec<str>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let before: Map<str, hemodock.docker.Sample> = Map.new()
     while !stop.is_cancelled() {
-        let news = try { News.Containers(hemodock.docker.containers(places)?) } catch {
-            e => News.NoContainers { why: hemodock.docker.explain(e) },
+        let all: Vec<hemodock.docker.Container> = try { hemodock.docker.containers(places, stop)? } catch {
+            e => {
+                tell(box, bell, News.NoContainers { why: hemodock.docker.explain(e) })
+                []
+            },
         }
-        tell(box, bell, move news)
+        if all.len() > 0 {
+            tell(box, bell, News.Containers(all.clone()))
+            let now: Map<str, hemodock.docker.Sample> = Map.new()
+            let uses: Vec<Use> = []
+            for c in all {
+                if stop.is_cancelled() { return }
+                if !hemodock.docker.is_up(c.state) { continue }
+                // One that just went has no numbers, and that's no trouble.
+                let .Ok(s) = (try hemodock.docker.sample(places, c.id, stop)) else { continue }
+                let cpu: Option<f64> = .None
+                if (try before.get(c.id)) is .Ok(b) { cpu = hemodock.docker.percent(b, s) }
+                uses.push(Use { id: c.id.clone(), cpu, memory: s.memory })
+                now.insert(c.id.clone(), s)
+            }
+            before = move now
+            tell(box, bell, News.Uses(move uses))
+        }
         let _ = stop.wait_timeout(PAUSE_NS)
+    }
+}
+
+/// How many containers can be started or stopped at the same time. Stopping one can take 10 seconds, or more.
+priv const HANDS: u64 = 4
+
+/// Does orders as they come. Returns when `orders` is closed, or `stop` is cancelled.
+pub fn work(places: Vec<str>, orders: std.sync.Channel<Order>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..HANDS { hands.push(fork { hand(places, orders, box, bell, stop) }) }
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+    }
+}
+
+priv fn hand(places: Vec<str>, orders: std.sync.Channel<Order>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while (try orders.recv()) is .Ok(o) {
+        if stop.is_cancelled() { return }
+        let why = try {
+            hemodock.docker.act(places, o.id, o.action, stop)?
+            ""
+        } catch { e => hemodock.docker.explain(e), }
+        // First what changed, so that the window never offers what was just done.
+        if (try hemodock.docker.containers(places, stop)) is .Ok(all) { tell(box, bell, News.Containers(move all)) }
+        tell(box, bell, News.Done { id: o.id.clone(), why })
     }
 }
 

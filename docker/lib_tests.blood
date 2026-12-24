@@ -67,7 +67,7 @@ test "the containers are asked for once, without changing anything" {
         defer hang_up(move listener, path)
         scope {
             let docker = fork { serve(listener, [reply(200, "[{\"Id\":\"a\",\"Names\":[\"/web\"],\"State\":\"running\"}]")])? }
-            let got = hemodock.docker.containers([path.clone()]) ?? []
+            let got = hemodock.docker.containers([path.clone()], std.tasks.scope_token()) ?? []
             assert got.len() == 1 && got[0].name == "web"
             assert std.tasks.Task.join(move docker)? == ["GET /containers/json?all=1 HTTP/1.1"]
         }
@@ -188,9 +188,82 @@ test "the first Docker that answers is used" {
         defer hang_up(move listener, path)
         scope {
             let docker = fork { serve(listener, [reply(200, "[]")])? }
-            let got = try { "${hemodock.docker.containers(["/tmp/hemodock-nothing-here.sock", path.clone(), "/tmp/nor-here.sock"])?.len()}" } catch { e => hemodock.docker.explain(e), }
+            let got = try { "${hemodock.docker.containers(["/tmp/hemodock-nothing-here.sock", path.clone(), "/tmp/nor-here.sock"], std.tasks.scope_token())?.len()}" } catch { e => hemodock.docker.explain(e), }
             assert got == "0"
             let _ = std.tasks.Task.join(move docker)
+        }
+    }
+}
+
+/// Does `action` against a Docker that answers `reply`: what was asked, and what the person is told.
+priv fn done(action: hemodock.docker.Action, answer: Reply) -> (str, str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = new_path()
+    let listener = std.sys.Unix.listen(path, 8)?
+    defer hang_up(move listener, path)
+    scope {
+        let docker = fork { serve(listener, [Reply { parts: answer.parts.clone(), stays: answer.stays }]) ?? [] }
+        let told = try { hemodock.docker.act([path.clone()], "abc", action, std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
+        let asked = std.tasks.Task.join_ok(move docker)
+        (asked[0].clone(), told)
+    }
+}
+
+test "each action asks Docker for just that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fine = Reply { parts: ["HTTP/1.1 204 No Content\r\n\r\n"] }
+        assert done(.Start, fine)? == ("POST /containers/abc/start HTTP/1.1", "done")
+        assert done(.Stop, fine)? == ("POST /containers/abc/stop HTTP/1.1", "done")
+        assert done(.Restart, fine)? == ("POST /containers/abc/restart HTTP/1.1", "done")
+        assert done(.Resume, fine)? == ("POST /containers/abc/unpause HTTP/1.1", "done")
+        // No `force`, which would delete a running one, and no `v`, which would delete its data.
+        assert done(.Delete, fine)? == ("DELETE /containers/abc HTTP/1.1", "done")
+    }
+}
+
+test "it's fine when it was already so, and Docker's refusals are passed on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert done(.Stop, Reply { parts: ["HTTP/1.1 304 Not Modified\r\n\r\n"] })?.1 == "done"
+        assert done(.Delete, reply(409, "{\"message\":\"container is running\"}"))?.1 == "Docker says: container is running (409)"
+        assert done(.Start, reply(500, "{\"message\":\"port is already allocated\"}"))?.1 == "Docker says: port is already allocated (500)"
+        assert done(.Start, Reply { parts: [""] })?.1 == "Lost the connection to Docker."
+    }
+}
+
+test "waiting for a slow stop can be given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        let began = std.sys.Clock.now()
+        scope {
+            let stop = std.tasks.scope_token()
+            let docker = fork { serve(listener, [Reply { parts: [], stays: true }]) ?? [] }
+            let waiting = fork { try { hemodock.docker.act([path.clone()], "abc", .Stop, stop)?; "done" } catch { e => hemodock.docker.explain(e), } }
+            let _ = stop.wait_timeout(100_000_000)
+            stop.cancel()
+            assert std.tasks.Task.join_ok(move waiting) != "done"
+            let _ = std.tasks.Task.join_ok(move docker)
+        }
+        assert std.sys.Clock.now() - began < 5_000_000_000
+    }
+}
+
+test "only what makes sense can be done" {
+    assert hemodock.docker.actions(.Running) == [.Restart, .Stop] && hemodock.docker.actions(.Paused) == [.Resume]
+    for s in [hemodock.docker.State.Running, .Paused, .Restarting, .Unknown] { assert !hemodock.docker.actions(s).contains(.Delete) }
+    for s in [hemodock.docker.State.Created, .Exited, .Dead] { assert hemodock.docker.actions(s).contains(.Delete) }
+}
+
+test "what a container uses is asked for without waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, "{\"memory_stats\":{\"usage\":5}}")])? }
+            let got = (try hemodock.docker.sample([path.clone()], "abc", std.tasks.scope_token())).ok()
+            assert got is .Some(s) && s.memory == 5
+            assert std.tasks.Task.join(move docker)? == ["GET /containers/abc/stats?stream=0&one-shot=1 HTTP/1.1"]
         }
     }
 }

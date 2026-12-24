@@ -1,0 +1,47 @@
+/// Changes containers. This is the only file that does.
+namespace hemodock.docker
+
+/// What can be done to a container.
+@derive(Copy, std.Eq, std.Show)
+pub enum Action { Start, Stop, Restart, Resume, Delete }
+
+/// What can be done to a container that's in this state.
+pub fn actions(s: State) -> Vec<Action> {
+    match s {
+        .Running => [.Restart, .Stop],
+        // Docker can't stop a paused container gently: it doesn't hear the question.
+        .Paused => [.Resume],
+        .Restarting => [.Stop],
+        .Created | .Exited => [.Start, .Delete],
+        .Dead => [.Delete],
+        .Unknown => [],
+    }
+}
+
+/// How long Docker may take. It gives a program 10 seconds to stop by itself, or as long as the container's owner chose.
+priv const PATIENCE_MS: u64 = 10 * 60 * 1000
+
+/// Does `action` to container `id`, and returns when it's done, or fails when `stop` is cancelled first. Docker itself then
+/// goes on. Doing what's already so is fine. Deleting never forces anything: Docker refuses while the container runs.
+pub fn act(places: Vec<str>, id: str, action: Action, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let url = "http://docker/containers/${id}"
+    let asked = match action {
+        .Start => http.ClientRequest.post("${url}/start"),
+        .Stop => http.ClientRequest.post("${url}/stop"),
+        .Restart => http.ClientRequest.post("${url}/restart"),
+        .Resume => http.ClientRequest.post("${url}/unpause"),
+        .Delete => http.ClientRequest.delete(url),
+    }.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: PATIENCE_MS, total_ms: PATIENCE_MS, idle_ms: PATIENCE_MS })
+    let fd = dial(places)?
+    let (status, body) = try {
+        provide { http.TlsNone } {
+            let s = http.HttpStream.open_fd_with_cancel(move fd, asked, limits(.Some(MAX_ANSWER)), stop)?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            (status, s.read_all_bytes_with_cancel(stop)?)
+        }
+    } catch { e => fail lost(e), }
+    // 304 means that it was already so.
+    if status != 304 && (status < 200 || status > 299) { fail refusal(status, body) }
+}

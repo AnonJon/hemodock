@@ -43,9 +43,9 @@ priv fn Screen.click(mut s: Screen, id: ui.Id) {
 /// Everything on screen that a screen reader would read out.
 priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.bytes).contains(words) }
 
-priv fn area() -> ui.Id { ui.Id.root().child("window").child("main") }
+priv fn area() -> ui.Id { ui.Id.root().child("all").child("window").child("main") }
 
-priv fn entry(id: str) -> ui.Id { ui.Id.root().child("window").child("side").child("list").child(id) }
+priv fn entry(id: str) -> ui.Id { ui.Id.root().child("all").child("window").child("side").child("list").child(id) }
 
 priv fn lines(n: u64) -> Vec<hemodock.docker.Line> {
     [hemodock.docker.Line { at: "2026-12-24T09:00:00.00${1_000_000 + i}Z", text: "line ${i}", is_error: i % 2 == 1 } for i in 0..n]
@@ -94,6 +94,19 @@ test "typing in the search field shows only the lines that match" {
     assert s.m.log.query == "" && s.says("line 999")
 }
 
+test "the newest line ends right at the bottom, in windows of any height" {
+    for height in [500.0f32, 507.0f32, 517.0f32] {
+        let m = some()
+        m.change(hemodock.Msg.Resize { width: 1100.0, height })
+        let s = open(m)
+        let body = s.scene.rect_of(area().child("body")) ?? ui.Rect.zero()
+        let r = s.m.log.rows()
+        let last = s.scene.rect_of(area().child("body").child("rows").index(r.end - r.first - 1)) ?? ui.Rect.zero()
+        let gap = body.y + body.h - last.y - last.h
+        assert body.h > 100.0 && last.h > 0.0 && gap > -0.6 && gap < 0.6
+    }
+}
+
 test "a click on a line shows all of it" {
     let m = some()
     let long = "${"word ".repeat(100)}end"
@@ -137,4 +150,64 @@ test "the dot tells how a container is doing, and a stopped one isn't unhealthy"
     c.is_unhealthy = false
     c.state = .Running
     assert hemodock.health(c).1 == "Running"
+}
+
+priv fn title() -> ui.Id { area().child("head").child("title") }
+
+test "the buttons fit what the container is doing" {
+    let s = open(some())
+    assert s.says("Stop") && s.says("Restart") && !s.says("Delete")
+    s.click(title().child("Stop"))
+    assert s.m.take_order() is .Some(o) && o.id == "1" && o.action is .Stop
+    assert s.says("Stopping…") && s.scene.rect_of(title().child("Stop")) is .None
+    s.m.hear(hemodock.News.Done { id: "1", why: "Docker says: no (500)" })
+    s.look()
+    assert s.says("Docker says: no (500)") && !s.says("Stopping…")
+    s.click(entry("5"))
+    s.click(title().child("Resume"))
+    assert s.m.take_order() is .Some(o) && o.id == "5" && o.action is .Resume
+}
+
+/// A screen that asks whether to delete container 6, and where that question is.
+priv fn asking() -> (Screen, ui.Id) {
+    let s = open(some())
+    s.click(entry("6"))
+    s.click(title().child("Delete…"))
+    assert s.says("Delete old-experiment?") && s.m.take_order() is .None
+    (move s, ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers"))
+}
+
+test "a container is deleted after a click on Delete in the question" {
+    let (s, answers) = asking()
+    s.click(answers.child("delete"))
+    assert s.m.take_order() is .Some(o) && o.id == "6" && o.action is .Delete
+    assert !s.says("Delete old-experiment?") && s.says("Deleting…")
+}
+
+test "a container stays after Keep it, Escape, Enter, or a click next to the question" {
+    for way in 0u64..4 {
+        let (s, answers) = asking()
+        match way {
+            0 => s.click(answers.child("keep")),
+            1 => s.do_(.Key { key: .Escape }),
+            2 => s.do_(.Key { key: .Enter }),
+            // Behind the question is another container.
+            _ => s.click(entry("1")),
+        }
+        assert s.m.take_order() is .None && s.m.picked == "6"
+        assert way == 2 || !s.says("Delete old-experiment?")
+    }
+}
+
+test "what containers use is shown, but not for stopped ones" {
+    let s = open(some())
+    assert s.says("17%") && s.says("1.4 GB") && s.says("CPU 2.4%   Memory 84 MB")
+    let m = some()
+    let all = m.containers.clone()
+    all[0].state = .Exited
+    m.hear(hemodock.News.Containers(move all))
+    assert !open(m).says("84 MB")
+    for (p, want) in [(0.0f64, "0.0%"), (0.04f64, "0.0%"), (0.05f64, "0.1%"), (9.94f64, "9.9%"), (9.96f64, "10%"), (249.6f64, "250%"), (-1.0f64, "0.0%")] { assert hemodock.cpu_text(.Some(p)) == want }
+    assert hemodock.cpu_text(.None) == "–"
+    for (n, want) in [(0u64, "0 MB"), (999_400_000u64, "999 MB"), (999_600_000u64, "1.0 GB"), (1_449_000_000u64, "1.4 GB"), (1_950_000_000u64, "2.0 GB")] { assert hemodock.memory_text(n) == want }
 }

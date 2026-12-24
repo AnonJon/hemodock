@@ -5,6 +5,7 @@ priv const LIST: str = "[{\"Id\":\"a\",\"Names\":[\"/a\"],\"State\":\"running\"}
 
 /// Answers `times` requests. A log has one line, and then stays open, except the one of `short`.
 priv fn pretend(listener: std.os.Fd, times: u64) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let uses: u64 = 0
     for _ in 0..times {
         let c = std.sys.Unix.accept(listener)?
         defer { std.sys.Net.close(move c) ?? () }
@@ -22,7 +23,10 @@ priv fn pretend(listener: std.os.Fd, times: u64) needs { std.sys.Unix, std.sys.N
             std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}\r\n${frame}\r\n")?
             if who == "short" { std.sys.Net.send(c, "0\r\n\r\n")? } else { while (std.sys.Net.recv_upto(c, mut got, 4096) ?? 0) > 0 {} }
         } else {
-            let body = if asked.contains("/containers/json") { LIST } else { "{\"Config\":{\"Tty\":false}}" }
+            // Every time, it has kept half a processor busy since the last.
+            if asked.contains("/stats?") { uses += 1 }
+            let counters = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":${uses * 50}},\"system_cpu_usage\":${uses * 100}}}"
+            let body = if asked.contains("/containers/json") { LIST } else if asked.contains("/stats?") { counters } else { "{\"Config\":{\"Tty\":false}}" }
             std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
         }
     }
@@ -35,6 +39,8 @@ priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
         .Ok(.NoContainers { why }) => why.clone(),
         .Ok(.Lines { job, lines }) => "job ${job}: ${lines[0].text}",
         .Ok(.LogEnded { job, why }) => "job ${job} ended${why}",
+        .Ok(.Uses(all)) => "uses ${hemodock.cpu_text(all[0].cpu)}",
+        .Ok(.Done { id, why }) => "done with ${id}${why}",
         .Err(_) => "nothing",
     }
 }
@@ -84,13 +90,73 @@ test "the containers are asked for again and again, also when Docker isn't there
             let watcher = fork { hemodock.watch([path.clone()], box, bell, stop) }
             assert next(box).starts_with("Docker isn't running.")
             let listener = std.sys.Unix.listen(path, 8) ?? { std.tasks.Task.join_ok(move watcher); return }
-            let docker = fork { pretend(listener, 1)? }
-            assert next(box) == "containers 1"
+            let docker = fork { pretend(listener, 4)? }
+            for cpu in ["–", "50%"] {
+                assert next(box) == "containers 1"
+                assert next(box) == "uses ${cpu}"
+            }
             stop.cancel()
             std.tasks.Task.join_ok(move watcher)
             let _ = std.tasks.Task.join(move docker)
             std.sys.Net.close(move listener) ?? ()
         }
         std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+/// The first line of the next request on `c`.
+priv fn heard(c: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv_upto(c, mut got, 4096) ?? 0
+    let text = std.bytes.to_str(got.view_of()) ?? ""
+    text[0..text.find(" HTTP") ?? 0].clone()
+}
+
+/// Takes two requests at the same time, and only ever answers the one that isn't about `slow`. Then it's asked for the list.
+priv fn half_asleep(listener: std.os.Fd) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let a = std.sys.Unix.accept(listener)?
+    defer { std.sys.Net.close(move a) ?? () }
+    let b = std.sys.Unix.accept(listener)?
+    defer { std.sys.Net.close(move b) ?? () }
+    let asked: Vec<str> = [heard(a), heard(b)]
+    let done = "HTTP/1.1 204 No Content\r\n\r\n"
+    if asked[0].contains("slow") { std.sys.Net.send(b, done)? } else { std.sys.Net.send(a, done)? }
+    pretend(listener, 1)?
+    // Until the slow one is given up.
+    let _ = if asked[0].contains("slow") { heard(a) } else { heard(b) }
+    asked.sort()
+    asked
+}
+
+test "a container that's slow to stop doesn't hold up another, and the new list comes before the word that it's done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "/tmp/hemodock-app-${std.sys.Clock.now()}.sock"
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Fs.remove(path) ?? () }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(64)
+        defer std.sync.Channel.release(move box)
+        let orders = std.sync.Channel.new<hemodock.Order>(0)
+        defer std.sync.Channel.release(move orders)
+        scope {
+            let stop = std.tasks.scope_token()
+            let docker = fork { half_asleep(listener) ?? [] }
+            let workers = fork { hemodock.work([path.clone()], orders, box, bell, stop) }
+            let _ = orders.try_send(hemodock.Order { id: "slow", action: .Stop })
+            let _ = orders.try_send(hemodock.Order { id: "quick", action: .Delete })
+            assert next(box) == "containers 1"
+            assert next(box) == "done with quick"
+            // Closing the window doesn't wait for the slow one.
+            let began = std.sys.Clock.now()
+            stop.cancel()
+            orders.close()
+            box.close()
+            std.tasks.Task.join_ok(move workers)
+            assert std.sys.Clock.now() - began < 3_000_000_000
+            assert std.tasks.Task.join_ok(move docker) == ["DELETE /containers/quick", "POST /containers/slow/stop"]
+        }
     }
 }

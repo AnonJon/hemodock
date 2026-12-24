@@ -112,3 +112,83 @@ test "the window's size decides how many lines are in view" {
     m.change(hemodock.Msg.Resize { width: 900.0, height: 10.0 })
     assert m.log.height == 0.0
 }
+
+priv fn order(id: str, action: hemodock.docker.Action) -> Option<hemodock.Order> { .Some(hemodock.Order { id: id.clone(), action }) }
+
+test "stopping happens at once, and only once until it's done" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a", "b"]))
+    m.change(hemodock.Msg.Do { id: "a", action: .Stop })
+    assert m.take_order() == order("a", .Stop) && m.take_order() is .None && m.doing_to("a") == .Some(hemodock.docker.Action.Stop)
+    m.change(hemodock.Msg.Do { id: "a", action: .Stop })
+    m.change(hemodock.Msg.Do { id: "a", action: .Restart })
+    assert m.take_order() is .None && m.actions("a").len() == 0
+    // Another container doesn't have to wait.
+    m.change(hemodock.Msg.Do { id: "b", action: .Restart })
+    assert m.take_order() == order("b", .Restart)
+    m.hear(hemodock.News.Containers([container("a", .Exited), container("b", .Running)]))
+    m.hear(hemodock.News.Done { id: "a", why: "" })
+    assert m.doing_to("a") is .None && m.doing_to("b") is .Some(_) && m.actions("a") == [.Start, .Delete]
+}
+
+test "nothing is done that doesn't fit the container any more" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a"]))
+    for a in [hemodock.docker.Action.Start, .Resume, .Delete] { m.change(hemodock.Msg.Do { id: "a", action: a }) }
+    m.change(hemodock.Msg.Do { id: "gone", action: .Stop })
+    assert m.take_order() is .None && m.asks_about == ""
+}
+
+test "deleting asks first, and only a yes to that question deletes" {
+    let m = hemodock.Model {}
+    let all: Vec<hemodock.docker.Container> = [container("a", .Exited), container("b", .Exited)]
+    m.hear(hemodock.News.Containers(all.clone()))
+    m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+    assert m.asks_about == "a" && m.take_order() is .None
+    m.change(hemodock.Msg.Keep)
+    m.change(hemodock.Msg.Delete { id: "a" })
+    assert m.asks_about == "" && m.take_order() is .None
+    m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+    m.change(hemodock.Msg.EscapeKey)
+    assert m.asks_about == ""
+    m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+    m.change(hemodock.Msg.Delete { id: "b" })
+    m.change(hemodock.Msg.Delete { id: "" })
+    assert m.take_order() is .None
+    m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+    m.hear(hemodock.News.Containers(all.clone()))
+    m.change(hemodock.Msg.Delete { id: "a" })
+    assert m.take_order() == order("a", .Delete) && m.asks_about == ""
+}
+
+test "the question goes away when the container starts, is gone or isn't picked any more" {
+    let started: Vec<hemodock.docker.Container> = [container("a", .Running), container("b", .Exited)]
+    let gone: Vec<hemodock.docker.Container> = [container("b", .Exited)]
+    for after in [started, gone] {
+        let m = hemodock.Model {}
+        m.hear(hemodock.News.Containers([container("a", .Exited), container("b", .Exited)]))
+        m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+        m.hear(hemodock.News.Containers(after.clone()))
+        assert m.asks_about == ""
+        m.change(hemodock.Msg.Delete { id: "a" })
+        assert m.asks_about == "" && m.take_order() is .None
+    }
+    let m = hemodock.Model {}
+    m.hear(hemodock.News.Containers([container("a", .Exited), container("b", .Exited)]))
+    m.change(hemodock.Msg.Do { id: "a", action: .Delete })
+    m.change(hemodock.Msg.Pick { id: "b" })
+    assert m.asks_about == ""
+}
+
+test "a refusal shows with its own container until something else is tried" {
+    let m = hemodock.Model {}
+    m.hear(containers(["a", "b"]))
+    m.change(hemodock.Msg.Do { id: "a", action: .Stop })
+    m.hear(hemodock.News.Done { id: "a", why: "Docker says: no (500)" })
+    assert m.refusal == "Docker says: no (500)" && m.doing.len() == 0
+    m.change(hemodock.Msg.Do { id: "a", action: .Stop })
+    assert m.refusal == ""
+    m.change(hemodock.Msg.Pick { id: "b" })
+    m.hear(hemodock.News.Done { id: "a", why: "Docker says: no (500)" })
+    assert m.refusal == ""
+}

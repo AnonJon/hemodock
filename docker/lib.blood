@@ -1,9 +1,10 @@
-/// Reads from Docker over its socket, a file on this computer.
+/// Talks to Docker over its socket, a file on this computer.
 ///
-/// Nothing here can change a container: every request comes from `request`, which only makes `GET`s.
+/// Nothing in this file can change a container: every request comes from `request`, which only makes `GET`s. The ones that
+/// do change something are in `act.blood`.
 namespace hemodock.docker
 
-/// Why something couldn't be read.
+/// Why something didn't work.
 @derive(std.Eq, std.Show)
 pub enum Trouble {
     /// Nothing answers at any of the places where Docker could be.
@@ -47,8 +48,9 @@ pub fn places(host: str, home: str) -> Vec<str> fails { Trouble } {
 }
 
 /// Every container, running or not. Asks the first of `places` where something answers.
-pub fn containers(places: Vec<str>) -> Vec<Container> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
-    read_containers(whole(places, "/containers/json?all=1", "the list of containers")?)?
+pub fn containers(places: Vec<str>, stop: std.tasks.CancelToken) -> Vec<Container>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    read_containers(whole(places, "/containers/json?all=1", "the list of containers", stop)?)?
 }
 
 @derive(Copy, std.Json)
@@ -66,7 +68,7 @@ struct RawMessage { @std.Json(omit_empty: true) message: str = "" }
 /// when the log ends, which is when the container stops, or when `stop` is cancelled.
 pub fn follow(places: Vec<str>, id: str, tail: u64, stop: std.tasks.CancelToken, each: |Vec<Line>| -> ())
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
-    let about = whole(places, "/containers/${id}/json", "the container")?
+    let about = whole(places, "/containers/${id}/json", "the container", stop)?
     let details = try { std.json.decode<RawDetails>(about)? } catch { _ => fail Trouble.Unreadable { what: "the container" }, }
     let reader = Reader.new(details.config.tty)
     let is_log = true
@@ -96,15 +98,16 @@ pub fn follow(places: Vec<str>, id: str, tail: u64, stop: std.tasks.CancelToken,
     if rest.len() > 0 { each(rest) }
 }
 
-/// Asks for `path` and returns the whole answer.
-priv fn whole(places: Vec<str>, path: str, what: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+/// Asks for `path` and returns the whole answer. Fails when `stop` is cancelled first.
+priv fn whole(places: Vec<str>, path: str, what: str, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
     let fd = dial(places)?
     let (status, body) = try {
         provide { http.TlsNone } {
-            let s = http.HttpStream.open_fd(move fd, request(path, 10_000), limits(.Some(MAX_ANSWER)))?
+            let s = http.HttpStream.open_fd_with_cancel(move fd, request(path, 10_000), limits(.Some(MAX_ANSWER)), stop)?
             defer http.HttpStream.close(move s)
             let status = s.status()
-            (status, s.read_all_bytes()?)
+            (status, s.read_all_bytes_with_cancel(stop)?)
         }
     } catch { e => fail lost(e), }
     if status != 200 { fail refusal(status, body) }
@@ -121,7 +124,7 @@ priv fn dial(places: Vec<str>) -> std.os.Fd needs { std.sys.Unix } fails { Troub
     fail Trouble.NotRunning
 }
 
-/// The only kind of request there is: one that changes nothing. It may take `limit_ms`, or forever when that's 0.
+/// A request that changes nothing. It may take `limit_ms`, or forever when that's 0.
 priv fn request(path: str, limit_ms: u64) -> http.ClientRequest {
     http.ClientRequest.get("http://docker${path}").with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: limit_ms, idle_ms: limit_ms })
 }

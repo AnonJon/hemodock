@@ -25,7 +25,7 @@ pub struct Log {
     known_until: str = ""
 }
 
-/// The rows in view: from `first` up to `end`, and how far the first one starts above the edge, in points.
+/// The rows in view: from `first` up to `end`, all of them whole, and the room left above them, in points.
 @derive(Copy, std.Eq, std.Show)
 pub struct Rows {
     first: u64
@@ -83,7 +83,10 @@ priv fn matches(text: str, query: str) -> bool { find(text, query) is .Some(_) }
 /// Where `query` first is in `text`, without minding whether A to Z are capitals.
 pub fn find(text: str, query: str) -> Option<u64> { if query == "" { .None } else { (try std.text.find_fold_from(text, query, 0)).ok() } }
 
-priv fn Log.lowest(l: Log) -> f32 { std.num.max(0.0, l.len().to_f32() * ROW - l.height) }
+/// How many whole rows fit.
+priv fn Log.fits(l: Log) -> u64 { (l.height / ROW).to_u64() }
+
+priv fn Log.lowest(l: Log) -> f32 { l.len().saturating_sub(l.fits()).to_f32() * ROW }
 
 /// Moves by `dy` points, down when it's positive. Reaching the end starts following again.
 pub fn Log.scroll(mut l: Log, dy: f32) {
@@ -98,8 +101,8 @@ pub fn Log.to_end(mut l: Log) { l.is_following = true }
 pub fn Log.resize(mut l: Log, height: f32) { l.height = std.num.max(0.0, height) }
 
 pub fn Log.rows(l: Log) -> Rows {
-    let top = if l.is_following { l.lowest() } else { std.num.min(l.top, l.lowest()) }
-    let first = (top / ROW).to_u64()
-    let end = std.num.min(l.len(), first + (l.height / ROW).to_u64() + 2)
-    Rows { first: std.num.min(first, end), end, above: top - first.to_f32() * ROW }
+    let first = ((if l.is_following { l.lowest() } else { std.num.min(l.top, l.lowest()) }) / ROW).to_u64()
+    if l.len() <= l.fits() { return Rows { first: 0, end: l.len(), above: 0.0 } }
+    // The room is above the rows, so that the newest line is at the very bottom.
+    Rows { first, end: first + l.fits(), above: l.height - l.fits().to_f32() * ROW }
 }

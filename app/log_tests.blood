@@ -36,16 +36,21 @@ test "scrolled up, nothing moves when more comes in, and the end starts it again
     l.scroll(1.0e9)
     assert l.is_following && first_and_last(l).1 == "line 199"
     l.scroll(-1.0e9)
-    assert l.rows() == hemodock.Rows { first: 0, end: 12, above: 0.0 }
+    assert l.rows() == hemodock.Rows { first: 0, end: 10, above: 0.0 }
     l.to_end()
     assert first_and_last(l).1 == "line 199"
 }
 
-test "a row can be partly in view" {
+test "small moves add up to whole rows, and what's left of the height is above them" {
     let l = filled(100)
     l.scroll(-1.0e9)
-    l.scroll(25.0)
-    assert l.rows() == hemodock.Rows { first: 1, end: 13, above: 7.0 }
+    for first in [0u64, 1, 1, 2] {
+        l.scroll(10.0)
+        assert l.rows() == hemodock.Rows { first, end: first + 10, above: 0.0 }
+    }
+    l.resize(187.0)
+    l.to_end()
+    assert l.rows() == hemodock.Rows { first: 90, end: 100, above: 7.0 }
 }
 
 test "a log that fits is always followed" {
@@ -125,9 +130,10 @@ test "the rows in view always exist and fill the window" (seed: u64) {
                 },
             }
             let r = l.rows()
-            let shown = (r.end - r.first).to_f32() * hemodock.ROW - r.above
-            if r.end > l.len() || r.above < 0.0 || r.above >= hemodock.ROW { ok = false }
-            if shown < std.num.min(l.height, l.len().to_f32() * hemodock.ROW) - 0.01 { ok = false }
+            let bottom = r.above + (r.end - r.first).to_f32() * hemodock.ROW
+            if r.end > l.len() || r.above < 0.0 || r.above >= hemodock.ROW || bottom > l.height + 0.01 { ok = false }
+            // Either everything is in view, or the last row ends right at the bottom.
+            if r.end - r.first < l.len() && bottom < l.height - 0.01 { ok = false }
             if l.is_following && l.len() > 0 && r.end != l.len() { ok = false }
         }
         ok

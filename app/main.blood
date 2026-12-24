@@ -9,7 +9,7 @@ priv const AT_ONCE: u64 = 64
 
 priv const HELP: str = "Usage: hemodock [--demo]
 
-Shows the containers on this computer and their logs. It can't change them.
+Shows the containers on this computer, their logs and what they use. Starts, stops and deletes them.
 
   --demo   shows made-up containers, without Docker
   --help   shows this
@@ -55,22 +55,27 @@ priv fn show(places: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.
     defer std.sync.Channel.release(move box)
     let jobs = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move jobs)
+    let orders = std.sync.Channel.new<Order>(0)
+    defer std.sync.Channel.release(move orders)
     scope {
         let stop = std.tasks.scope_token()
+        let workers = fork { work(places, orders, box, bell, stop) }
         let watcher = fork { watch(places, box, bell, stop) }
         let reader = fork { read_logs(places, jobs, box, bell) }
-        run(box, jobs, ear)
+        run(box, jobs, orders, ear)
         // Everyone who waits for the window has to hear that it's gone.
         jobs.close()
+        orders.close()
         box.close()
         stop.cancel()
         std.tasks.Task.join_ok(move watcher)
         std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move workers)
     }
     0
 }
 
-priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, ear: std.os.Fd) needs { std.sys.Net, ui.WindowHost } {
+priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, orders: std.sync.Channel<Order>, ear: std.os.Fd) needs { std.sys.Net, ui.WindowHost } {
     let r = ui.app.Runner.open<Window, Msg>()
     defer r.close()
     let m = Model {}
@@ -95,6 +100,7 @@ priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, ear: std.o
                 }
                 change(mut m, msg, mut cmds)
                 if m.take_job() is .Some(job) { let _ = jobs.try_send(move job) }
+                if m.take_order() is .Some(order) { let _ = orders.try_send(move order) }
             })
         if !goes_on { return }
     }
@@ -111,7 +117,7 @@ priv fn change(mut m: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Where the search field is in the window.
-pub fn find_field() -> ui.Id { ui.Id.root().child("window").child("main").child("head").child("find") }
+pub fn find_field() -> ui.Id { ui.Id.root().child("all").child("window").child("main").child("head").child("find") }
 
 priv fn show_demo() -> u8 needs { ui.WindowHost } {
     let r = ui.app.Runner.open<Window, Msg>()
@@ -124,6 +130,7 @@ priv fn show_demo() -> u8 needs { ui.WindowHost } {
             |mut m, move msg, mut cmds| {
                 change(mut m, msg, mut cmds)
                 if m.take_job() is .Some(job) { demo_log(mut m, job) }
+                if m.take_order() is .Some(order) { demo_act(mut m, order) }
             })
         if !goes_on { return 0 }
     }
