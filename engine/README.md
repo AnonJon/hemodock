@@ -3,10 +3,12 @@
 A small Linux with Docker in it, for Macs with an Apple chip. The Hemodock app brings it along. It isn't ready for real use: see what's
 missing below.
 
+In this folder:
+
 ```sh
 tools/make.sh                      # downloads Alpine Linux, checks its signatures, and makes everything in out
 out/engine start ~/try             # Docker answers at ~/try/run/docker.sock about a second later
-DOCKER_HOST=unix://$HOME/try/run/docker.sock ~/blood/hemodock/hemodock
+DOCKER_HOST=unix://$HOME/try/run/docker.sock ../hemodock
 curl -X POST --unix-socket ~/try/run/docker.sock http://docker/hemodock/stop
 ```
 

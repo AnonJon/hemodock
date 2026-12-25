@@ -107,9 +107,9 @@ blood build hemodock.main --release -o hemodock
 
 `./hemodock --demo` shows made-up containers, without Docker.
 
-Built like this it has no engine. Set `HEMODOCK_ENGINE` to the `out` folder of [the
-engine](../hemodock-engine) to give it one, and `HEMODOCK_HOME` to keep everything in another folder
-than usual.
+Built like this it has no engine. `engine/tools/make.sh` builds [the engine](engine), which takes the internet
+and Apple's developer tools for macOS 27. Set `HEMODOCK_ENGINE` to the full path of `engine/out` to use it, and `HEMODOCK_HOME` to keep everything
+in another folder than usual.
 
 It looks for Docker where OrbStack, Docker Desktop and Colima put it. Set `DOCKER_HOST` to use another
 one. That only works for a Docker on this computer (`unix://...`).
@@ -117,7 +117,8 @@ one. That only works for a Docker on this computer (`unix://...`).
 ## Work on it
 
 `docker` talks to Docker and knows nothing about windows. Only [`act.blood`](docker/act.blood) in it changes
-anything. `app` is the window. The tests use a pretend Docker, never yours:
+anything. `app` is the window. [`engine`](engine) is the small Linux with Docker in it, and is built and
+tested on its own. The tests use a pretend Docker, never yours:
 
 ```sh
 blood test --release
@@ -128,8 +129,8 @@ mac/install_test.py` then tries `install.sh` on it, in a temporary folder. `pyth
 mac/engine_test.py` tries the app itself with its engine: it opens the window a few times, for some
 seconds each.
 
-To release a new version, change it in both `package.blood` files and in `app/main.blood`, and build
-the engine with `tools/make.sh VERSION`. GitHub's machines can't do that, since they can't run Linux
+To release a new version, change it in `docker/package.blood`, `app/package.blood` and `app/main.blood`, and build
+the engine with `engine/tools/make.sh VERSION`. GitHub's machines can't do that, since they can't run Linux
 inside themselves.
 
 ## How it was measured

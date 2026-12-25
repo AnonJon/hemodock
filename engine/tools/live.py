@@ -34,7 +34,9 @@ class Engine:
     def __enter__(self): return self
 
     def __exit__(self, kind, *_):
-        if kind: print("engine said:\n" + self.said() + "Linux said:\n" + (self.dir / "run/run.log").read_text()[-1500:])
+        # What goes wrong at the very start is before Linux said anything.
+        log = self.dir / "run/run.log"
+        if kind: print("engine said:\n" + self.said() + "Linux said:\n" + (log.read_text()[-1500:] if log.exists() else "nothing"))
         if self.p.poll() is None:
             try: self.stop()
             except subprocess.TimeoutExpired: self.p.kill()
@@ -467,7 +469,9 @@ def folders():
             # When the Mac is busy, it may tell only now that this file was made. Whoever hears that must find what was in it then.
             early = e.log("size").splitlines(); assert set(early) <= {"1 1"}, early
             took = happens("eyes", lambda: (d / "f").write_text("two two"), "c\t/x\tf", "w\t/x\tf"); time.sleep(1)
-            assert set(e.log("size").splitlines()[len(early):]) == {"two two 7"} and "c\t/f" in e.log("one"), (e.log("size"), e.log("one"))
+            # Python empties the file before it writes, and whoever is quick sees that too.
+            saw = [l.strip() for l in e.log("size").splitlines()[len(early):]]
+            assert saw[-1:] == ["two two 7"] and set(saw) <= {"0", "two two 7"} and "c\t/f" in e.log("one"), (saw, e.log("one"))
             happens("eyes", lambda: (d / odd).unlink(), f"d\t/x\t{odd}"); happens("eyes", lambda: (d / "newdir").mkdir(), "n\t/x\tnewdir")
             happens("eyes", lambda: (d / "new").write_text("n"), "n\t/x\tnew"); (d / "t").write_text("whole"); happens("eyes", lambda: (d / "t").rename(d / "f"), "n\t/x\tf", "d\t/x\tt")
             happens("eyes", lambda: [(d / f"m{i}").write_text("x") for i in range(300)], *(f"n\t/x\tm{i}" for i in range(300)))
@@ -889,6 +893,7 @@ def strange():
 
 
 if __name__ == "__main__":
+    (HOME / "run").mkdir(exist_ok=True)  # some tests play in there, and a fresh copy of the code doesn't have it
     tests = {t.__name__: t for t in (containers, folders, burst, ports, network, home, ways, ends, sleeps, comes_back, starts, intel, weigh, gives_back, updates, alone, fast, strange)}
     if len(sys.argv) == 2:
         began = time.monotonic(); tests[sys.argv[1]](); print(f"pass {sys.argv[1]} ({time.monotonic() - began:.0f} s)"); sys.exit()

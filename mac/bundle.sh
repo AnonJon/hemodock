@@ -3,20 +3,20 @@
 #
 #   mac/bundle.sh [FOLDER]     # FOLDER is dist unless you say otherwise
 #
-# leaves Hemodock.app, Hemodock_VERSION_arm64.zip and checksums.txt there. The engine comes from ENGINE, which is ../hemodock-engine/out
+# leaves Hemodock.app, Hemodock_VERSION_arm64.zip and checksums.txt there. The engine comes from ENGINE, which is engine/out
 # unless you say otherwise. With ENGINE=none the app comes without one, and only shows another Docker.
 set -eu
 
 cd "$(dirname "$0")/.."
 out=${1:-dist}
 app=$out/Hemodock.app
-engine=${ENGINE:-../hemodock-engine/out}
+engine=${ENGINE:-engine/out}
 
 [ "$(uname -s) $(uname -m)" = "Darwin arm64" ] || { echo "This needs a Mac with an Apple chip." >&2; exit 1; }
 version=$(sed -n 's/^    version: "\([0-9][0-9.]*\)"$/\1/p' app/package.blood)
 [ -n "$version" ] || { echo "app/package.blood has no version." >&2; exit 1; }
 if [ "$engine" != none ]; then
-    [ -f "$engine/version" ] || { echo "There's no engine at $engine. Build it there with tools/make.sh." >&2; exit 1; }
+    [ -f "$engine/version" ] || { echo "There's no engine at $engine. Build it with engine/tools/make.sh." >&2; exit 1; }
     [ "$(cut -d' ' -f1 "$engine/version")" = "$version" ] || { echo "The engine says $(cat "$engine/version"), but app/package.blood says $version." >&2; exit 1; }
 fi
 

@@ -7,7 +7,7 @@ Dockers, their settings and the real Hemodock's data aren't touched. It takes po
 import http.client, json, os, pathlib, plistlib, shutil, signal, socket, subprocess, sys, tempfile, time
 
 DIST = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "dist").resolve()
-CODE = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "../hemodock-engine").resolve()
+CODE = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "engine").resolve()
 ROOT = pathlib.Path(tempfile.mkdtemp(prefix="hde.app", dir="/tmp")).resolve()
 APP, USER = ROOT / "My Apps/Hemodock.app", ROOT / "user"
 DATA = USER / "Library/Application Support/Hemodock"
