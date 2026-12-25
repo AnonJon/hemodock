@@ -1,0 +1,11 @@
+# What Blood makes while building.
+.blood/
+*.o
+# Python leaves these.
+__pycache__/
+# What tools/get.py downloads, and what a build and its tests keep.
+/cache/
+# The built engine: tools/make.sh makes it.
+/out/
+# A running engine.
+/run/

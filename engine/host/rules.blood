@@ -1,0 +1,226 @@
+/// What the engine decides, without doing any of it.
+namespace engine
+
+/// What someone wants from Docker.
+@derive(Copy, std.Eq, std.Show)
+pub enum Wish {
+    /// Only to look at something that can't change while no container runs. `docker ps` does, and Hemodock every 2 seconds.
+    Glance
+    /// Everything else.
+    Work
+    /// How the engine is, which it answers itself and never passes on.
+    Status
+    /// To switch the engine off, and end it.
+    Stop
+}
+
+/// Tells by the first line of a request, such as `GET /v1.51/containers/json?all=1 HTTP/1.1`.
+pub fn wish(line: str) -> Wish {
+    if line.starts_with("GET /hemodock ") { return .Status }
+    if line.starts_with("POST /hemodock/stop ") { return .Stop }
+    if !line.starts_with("GET /") && !line.starts_with("HEAD /") { return .Work }
+    let path = target(line)
+    let end = path.find("?") ?? path.len()
+    let bare = path[0..end]
+    // Docker's programs put a version in front.
+    let is_versioned = bare.starts_with("/v1.")
+    let rest = if is_versioned { (try bare.find_from("/", 1)) .ok() ?? bare.len() } else { 0u64 }
+    match bare[rest..bare.len()] {
+        "/_ping" | "/version" | "/info" | "/containers/json" => .Glance,
+        _ => .Work,
+    }
+}
+
+/// The address in the first line of a request, or empty.
+pub fn target(line: str) -> str {
+    let from = (line.find(" ") ?? line.len()) + 1
+    if from >= line.len() { return "" }
+    let to = (try line.find_from(" ", from)).ok() ?? line.len()
+    line[from..to].clone()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawPort {
+    @std.Json(omit_empty: true) public_port: Option<u16> = .None
+    @std.Json(rename: "Type", omit_empty: true) kind: str = ""
+    @std.Json(rename: "IP", omit_empty: true) ip: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawContainer {
+    @std.Json(omit_empty: true) state: str = ""
+    @std.Json(omit_empty: true) ports: Option<Vec<RawPort>> = .None
+    @std.Json(omit_empty: true) mounts: Option<Vec<RawMount>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawMount {
+    @std.Json(omit_empty: true) source: str = ""
+    @std.Json(rename: "Type", omit_empty: true) kind: str = ""
+}
+
+/// A port that a container wants on the Mac.
+@derive(Copy, std.Eq, std.Show)
+pub struct Port {
+    pub number: u16
+    pub is_udp: bool = false
+    /// For everyone who can reach this Mac, and not only for programs on it.
+    pub is_public: bool = false
+}
+
+/// What goes on inside.
+@derive(std.Eq, std.Show)
+pub struct Inside {
+    /// How many containers run, or are about to.
+    pub running: u64 = 0
+    /// The ports that they want.
+    pub ports: Vec<Port> = []
+    /// The Mac's files and folders that they use, in order.
+    pub folders: Vec<str> = []
+}
+
+/// Reads Docker's list of all containers.
+pub fn read_inside(json: str) -> Option<Inside> {
+    let .Ok(all) = (try std.json.decode<Vec<RawContainer>>(json)) else { return .None }
+    let inside = Inside {}
+    for c in all {
+        // A state that isn't known here counts as running, so that nothing's ever switched off by mistake.
+        if c.state == "exited" || c.state == "created" || c.state == "dead" { continue }
+        inside.running += 1
+        for p in c.ports ?? [] {
+            let number = p.public_port ?? 0
+            if number == 0 || p.kind != "tcp" && p.kind != "udp" { continue }
+            // Without an address, a port is published at 127.0.0.1, so whoever has one of these has asked for the whole network.
+            let is_udp = p.kind == "udp"
+            let is_public = p.ip == "0.0.0.0" || p.ip == "::"
+            let same = [o for o in inside.ports if o.number == number && o.is_udp == is_udp]
+            if same.len() > 0 && (same[0].is_public || !is_public) { continue }
+            inside.ports.retain { o => o.number != number || o.is_udp != is_udp }
+            inside.ports.push(Port { number: number, is_udp: is_udp, is_public: is_public })
+        }
+        for m in c.mounts ?? [] {
+            if m.kind == "bind" && is_macs(m.source) && !inside.folders.contains(m.source) { inside.folders.push(m.source.clone()) }
+        }
+    }
+    inside.folders.sort()
+    .Some(inside)
+}
+
+/// Whether a path in Linux is one of the Mac's, which are at the same places there. `engine.sh` puts them there.
+pub fn is_macs(path: str) -> bool {
+    for at in ["/Users", "/Volumes", "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"] {
+        if path == at || path.starts_with("${at}/") { return true }
+    }
+    false
+}
+
+/// Linux's own address, from what it said since it started, or empty. It says so again when it changes.
+pub fn address(log: str) -> str {
+    let last = ""
+    for line in log.split("\n") {
+        let at = line.find("] address ") ?? continue
+        last = line[at + 10..line.len()].trim().clone()
+    }
+    last
+}
+
+/// Whether the Mac slept between two looks at its clock, which are never this far apart otherwise. Linux's clock stands still meanwhile.
+pub fn has_slept(before_ms: i64, now_ms: i64) -> bool { now_ms - before_ms > 5_000 }
+
+/// What an engine says about itself.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Status {
+    /// Which build it is.
+    pub version: str
+    /// `off`, `starting`, `on` or `stopping`. It's also off when it sleeps.
+    pub state: str
+    /// How many containers run.
+    pub running: u64
+}
+
+/// What to do when an engine should run, given what the one that runs already says.
+@derive(Copy, std.Eq, std.Show)
+pub enum Next {
+    /// It's the right one.
+    Nothing
+    /// It's from another version of the app, and nobody would miss it.
+    Replace
+    /// It's from another version, but containers run in it. That's for its owner to decide.
+    Ask
+}
+
+pub fn next(version: str, there: Status) -> Next {
+    if there.version == version { return .Nothing }
+    if there.running == 0 { .Replace } else { .Ask }
+}
+
+/// The ports that are in `a` and not in `b`.
+pub fn missing(a: Vec<Port>, b: Vec<Port>) -> Vec<Port> { [p for p in a if !b.contains(p)] }
+
+/// Whether the engine can go off: nothing runs, nobody works with it, and it has been so for `idle_ms`.
+pub fn may_sleep(running: u64, busy: i32, quiet_ms: i64, idle_ms: i64) -> bool { running == 0 && busy <= 0 && quiet_ms >= idle_ms }
+
+/// It's not worth the work for less than this, in megabytes.
+pub const LEAST: u32 = 128
+/// Linux always keeps this much free memory for whoever needs some all of a sudden.
+pub const SPARE: u32 = 384
+
+/// When Linux should tell which memory it doesn't need, so that macOS can forget what's in there.
+@derive(Copy, std.Eq, std.Show)
+pub struct Packed {
+    /// How much was still packed after the last time, and how much was free.
+    pub left: u32 = 0
+    pub free: u32 = 0xffff_ffff
+    /// How many looks to skip, and how many it was last time.
+    pub skip: u32 = 0
+    pub skipped: u32 = 0
+}
+
+/// How many of the `free` megabytes to take for a moment, when macOS has packed that many of all `mb`. As long as it packs nothing, the Mac
+/// has enough memory and nobody has to do anything. Each time costs about half a second of work, and what Linux still uses gets packed too, so
+/// there must be a good reason: more is packed than Linux uses, something has ended, or much more is packed than the last time.
+pub fn Packed.to_borrow(mut p: Packed, packed: u32, free: u32, mb: u32) -> u32 {
+    p.left = std.num.min(p.left, packed)
+    p.free = std.num.min(p.free, free)
+    let waits = p.skip
+    p.skip -= std.num.min(p.skip, 1)
+    if packed < LEAST || free < SPARE + LEAST { return 0 }
+    let has_ended = free >= p.free + LEAST * (waits + 1)
+    if has_ended || waits == 0 && (packed + free >= mb + LEAST || packed >= p.left + LEAST * 4) { free - SPARE } else { 0 }
+}
+
+/// Remembers how it went. When it was hardly worth it, the next time is further away, up to about five minutes.
+pub fn Packed.rest(mut p: Packed, before: u32, after: u32, free: u32) {
+    p.left = after
+    p.free = free
+    p.skipped = if after + LEAST <= before { 0 } else { std.num.min(p.skipped * 2 + 1, 63) }
+    p.skip = p.skipped
+}
+
+/// Answers from before the engine went off, for those who only want to glance.
+@derive(std.Eq, std.Show)
+pub struct Memory {
+    /// What was asked for lately, newest last, as in `GET /containers/json?all=1`.
+    pub asked: Vec<str> = []
+    pub answers: Vec<(str, Vec<u8>)> = []
+}
+
+/// The most different questions to keep in mind.
+pub const MOST: u64 = 16
+
+/// A question without the parts that don't matter, such as `GET /containers/json`.
+pub fn question(line: str) -> str { "${if line.starts_with("HEAD") { "HEAD" } else { "GET" }} ${target(line)}" }
+
+pub fn Memory.note(mut m: Memory, q: str) {
+    m.asked.retain { a => a != q }
+    m.asked.push(q.clone())
+    if m.asked.len() > MOST { m.asked.drop_front(1) }
+}
+
+pub fn Memory.answer(m: Memory, q: str) -> Option<Vec<u8>> {
+    for (asked, bytes) in m.answers { if asked == q { return .Some(bytes.clone()) } }
+    .None
+}

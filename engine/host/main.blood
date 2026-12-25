@@ -1,0 +1,570 @@
+/// `engine run FOLDER` runs Linux and Docker whenever someone needs them, and `engine start FOLDER` does so in the background. Everything they
+/// keep is in that folder. What they're made of is next to this program, and never changes.
+namespace engine
+
+/// What only C can do, in `mac.m`.
+shareable extern service Mac {
+    fn start(@ptr kernel: [u8], @ptr start: [u8], @ptr disk: [u8], @ptr system: [u8], @ptr log: [u8], @ptr mac: [u8], mb: u32, mut why: [u8]) -> i32 = "vm_start"
+    fn rosetta() -> i32 = "vm_rosetta"
+    fn is_on() -> i32 = "vm_is_on"
+    fn drop_it() = "vm_drop"
+    fn free() -> u32 = "vm_free"
+    fn borrow(mb: u32) = "vm_borrow"
+    fn borrowed() -> u32 = "vm_borrowed"
+    fn packed(mb: u32) -> u32 = "vm_packed"
+    fn door(port: u32) -> i32 = "vm_door"
+    fn at(@ptr ip: [u8]) = "vm_at"
+    fn join(client: i32, port: u32, head: [u8], is_work: i32) = "vm_join"
+    fn busy() -> i32 = "vm_busy"
+    fn quiet_ms() -> i64 = "vm_quiet_ms"
+    fn listen(@ptr path: [u8]) -> i32 = "mac_listen"
+    fn accept(listener: i32, ms: i32) -> i32 = "mac_accept"
+    fn visit(@ptr path: [u8]) -> i32 = "mac_visit"
+    fn asked() -> i32 = "mac_asked"
+    fn ask_() = "mac_ask"
+    fn spawn(@ptr program: [u8], @ptr folder: [u8], @ptr mb: [u8], @ptr seconds: [u8], @ptr log: [u8]) -> i32 = "mac_spawn"
+    fn ended(pid: i32) -> i32 = "mac_ended"
+    fn watch(@ptr paths: [u8]) = "mac_watch"
+    fn starts(known: u64) -> u64 = "mac_starts"
+    fn started(n: u64) = "mac_started"
+    fn open(port: u16, is_udp: i32, everyone: i32) -> i32 = "mac_open"
+    fn close(port: u16, is_udp: i32) = "mac_close"
+}
+
+/// The doors inside.
+priv const DOCKER: u32 = 2375
+priv const OFF: u32 = 1024
+priv const TIDY: u32 = 1025
+priv const WOKE: u32 = 1030
+
+/// The most that containers, images and volumes can take up. Only what's used takes up room on the Mac.
+priv const DISK: u64 = 256 * 1024 * 1024 * 1024
+
+/// How many can be let in at the same time. Once they are in, there's no limit.
+priv const HANDS: u64 = 8
+
+@derive(Copy, std.Eq, std.Show)
+enum Phase { Off, Starting, On, Stopping }
+
+/// What everyone here has to agree on.
+struct State {
+    phase: Phase = .Off
+    /// Someone waits for it to be on.
+    is_wanted: bool = true
+    is_over: bool = false
+    inside: Inside = Inside {}
+    /// How many starts of containers `inside` knows of. Whoever asked for them waits for the ports.
+    starts: u64 = 0
+    memory: Memory = Memory {}
+}
+
+priv fn is_over(state: std.sync.Mutex<State>) -> bool { state.with { mut s => s.is_over } }
+
+priv fn is_on(state: std.sync.Mutex<State>) -> bool { state.with { mut s => s.phase is .On } }
+
+struct Options {
+    /// Where this program is, with Linux and Docker.
+    out: str
+    /// The folder with everything that has to stay.
+    home: str
+    /// Which build this is.
+    version: str
+    mb: u32
+    idle_ms: i64
+}
+
+/// `s` as C wants it, with a zero at the end.
+priv fn c_text(s: str) -> Vec<u8> {
+    let all: Vec<u8> = [s.byte(i) for i in 0..s.len()]
+    all.push(0)
+    all
+}
+
+/// The digits of `s` as a number.
+priv fn number(s: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.len() { if s.byte(i) >= 48 && s.byte(i) <= 57 && n < 100_000_000 { n = n * 10 + (s.byte(i) - 48).to_u32() } }
+    n
+}
+
+priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("engine: ${what}") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac } {
+        let what = std.sys.Env.arg(0) ?? ""
+        let out = here() ?? "."
+        let (home, mb, seconds) = (std.sys.Env.arg(1) ?? ".", std.sys.Env.arg(2) ?? "4096", std.sys.Env.arg(3) ?? "30")
+        let version = std.text.from_utf8_lossy(std.sys.Fs.read("${out}/version") ?? []).trim().clone()
+        let o = Options { out, home, version, mb: number(mb), idle_ms: number(seconds).to_i64() * 1000 }
+        match what {
+            "setup" => if start(o, "setup.img", "", "setup.log") {
+                while Mac.is_on() == 1 { std.time.sleep(std.time.millis(100)) }
+                Mac.drop_it()
+                0
+            } else { 1 },
+            "run" => run(o),
+            "start" => start_alone(o, mb, seconds),
+            _ => {
+                std.sys.Stdio.eprintln("Usage: engine run|start|setup FOLDER [MEGABYTES] [SECONDS BEFORE IT GOES OFF]")
+                1
+            },
+        }
+    }
+}
+
+/// The folder that this program is in.
+priv fn here() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let me = std.sys.Fs.resolve(std.sys.Process.self_path() ?? return .None) ?? return .None
+    let slash = me.rfind("/") ?? return .None
+    .Some(me[0..slash].clone())
+}
+
+/// Makes the folder and the disk, if they aren't there yet. A new disk is empty, and Linux formats it.
+priv fn prepare(o: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(o.home)?
+    if !std.sys.Fs.exists("${o.home}/run")? { std.sys.Fs.create_dir_mode("${o.home}/run", 0o700)? }
+    let disk = std.sys.Fs.open("${o.home}/run/disk.img", .ReadWriteCreate)?
+    defer { std.sys.Fs.close(move disk) ?? () }
+    if std.sys.Fs.size(disk)? == 0 { std.sys.Fs.truncate(disk, DISK)? }
+}
+
+priv fn start(o: Options, img: str, system: str, log: str) -> bool needs { Mac, std.sys.Stdio, std.sys.Fs } {
+    if (try prepare(o)) is .Err(e) {
+        say("Can't use ${o.home}: ${std.text.show(e)}")
+        return false
+    }
+    let why: Vec<u8> = [0u8 for _ in 0..512]
+    if Mac.start(c_text("${o.out}/kernel"), c_text("${o.out}/${img}"), c_text("${o.home}/run/disk.img"), c_text(system), c_text("${o.home}/run/${log}"), c_text("${o.home}/run/mac"), o.mb, mut why) == 0 { return true }
+    let end = why.find_index { b => b == 0 } ?? 0
+    say(std.text.from_utf8_lossy(why[0..end]))
+    false
+}
+
+/// Sees to it that an engine runs, on its own. One from another version of the app is replaced, unless containers run in it: then this
+/// returns 3 and leaves it alone.
+priv fn start_alone(o: Options, mb: str, seconds: str) -> u8 needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if (try prepare(o)) is .Err(e) {
+        say("Can't use ${o.home}: ${std.text.show(e)}")
+        return 1
+    }
+    let until = std.sys.Clock.now() + 40_000_000_000
+    while visit(o, "GET /hemodock") is .Some(there) {
+        match next(o.version, there) {
+            // One that's on its way out is as good as gone.
+            .Nothing => if there.state != "stopping" { return 0 },
+            .Replace => { let _ = visit(o, "POST /hemodock/stop") },
+            .Ask => {
+                say("Another version runs, with containers in it.")
+                return 3
+            },
+        }
+        if std.sys.Clock.now() > until {
+            say("The one before this doesn't stop.")
+            return 1
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    let pid = Mac.spawn(c_text("${o.out}/engine"), c_text(o.home), c_text(mb), c_text(seconds), c_text("${o.home}/run/engine.log"))
+    while pid > 0 && std.sys.Clock.now() < until {
+        // When two are started at once, one of them wins, and that's fine.
+        if visit(o, "GET /hemodock") is .Some(_) { return 0 }
+        if Mac.ended(pid) == 1 { break }
+        std.time.sleep(std.time.millis(10))
+    }
+    say("It doesn't start. ${o.home}/run/engine.log may say why.")
+    1
+}
+
+/// Asks the engine that runs, if there's one.
+priv fn visit(o: Options, request: str) -> Option<Status> needs { Mac, std.sys.Net } {
+    let raw = Mac.visit(c_text("${o.home}/run/docker.sock"))
+    if raw < 0 { return .None }
+    let said = std.text.from_utf8_lossy(talk(raw, "${request} HTTP/1.0\r\n\r\n"))
+    let at = said.find("\r\n\r\n") ?? return .None
+    (try std.json.decode<Status>(said[at + 4..said.len()])).ok()
+}
+
+priv fn run(o: Options) -> u8 needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    if (try prepare(o)) is .Err(e) {
+        say("Can't use ${o.home}: ${std.text.show(e)}")
+        return 1
+    }
+    let listener = Mac.listen(c_text("${o.home}/run/docker.sock"))
+    if listener < 0 {
+        say(if listener == -2 { "It's running already." } else { "Can't open ${o.home}/run/docker.sock" })
+        return 1
+    }
+    if Mac.rosetta() == 1 { say("Containers for Intel don't run, because Rosetta isn't installed. This installs it: softwareupdate --install-rosetta") }
+    let state = std.sync.Mutex.new(State {})
+    let guests = std.sync.Channel.new<i32>(0)
+    // Rung when the ports may have changed.
+    let bell = std.sync.Channel.new<bool>(0)
+    // Only one looks inside at a time, so that nobody writes down something old over something new.
+    let looking = std.sync.Mutex.new(false)
+    let code = serve(o, state, guests, looking, bell, listener)
+    std.sync.Channel.release(move guests)
+    std.sync.Channel.release(move bell)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move looking)
+    code
+}
+
+priv fn serve(o: Options, state: std.sync.Mutex<State>, guests: std.sync.Channel<i32>, looking: std.sync.Mutex<bool>, bell: std.sync.Channel<bool>, listener: i32) -> u8
+    needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    scope {
+        let hands = fork { all_hands(o, state, guests) }
+        let door = fork { let_in(state, guests, listener) }
+        let watcher = fork { watch(o, state, looking, bell) }
+        let greeter = fork { greet(o, state, looking, bell) }
+        let helper = fork { help_the_mac(o, state) }
+        let code = keep(o, state, bell)
+        state.with { mut s => s.is_over = true }
+        guests.close()
+        std.tasks.Task.join_ok(move door)
+        std.tasks.Task.join_ok(move hands)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move greeter)
+        code
+    }
+}
+
+// --- who comes in ---
+
+priv fn let_in(state: std.sync.Mutex<State>, guests: std.sync.Channel<i32>, listener: i32) needs { Mac } {
+    while !is_over(state) {
+        let g = Mac.accept(listener, 250)
+        if g >= 0 { let _ = guests.try_send(g) }
+    }
+}
+
+priv fn all_hands(o: Options, state: std.sync.Mutex<State>, guests: std.sync.Channel<i32>) needs { Mac, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..HANDS { hands.push(fork { hand(o, state, guests) }) }
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+    }
+}
+
+priv fn hand(o: Options, state: std.sync.Mutex<State>, guests: std.sync.Channel<i32>) needs { Mac, std.sys.Net, std.sys.Clock } {
+    while (try guests.recv()) is .Ok(g) { welcome(o, state, g) }
+}
+
+/// What to do with a guest.
+enum Turn { Joined, Wait, Reply(Vec<u8>), Over }
+
+/// Finds out what a guest wants, and connects it to Docker, waking it if need be.
+priv fn welcome(o: Options, state: std.sync.Mutex<State>, guest: i32) needs { Mac, std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(guest)
+    let got = std.bytes.Bytes.with_capacity(4096)
+    // The first line says what it is. What's behind it is only passed on.
+    while !(std.bytes.to_str(got.view_of()) ?? "").contains("\r\n\r\n") && got.len() < 65536 {
+        if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { break }
+    }
+    if got.len() == 0 { return std.sys.Net.close_quiet(move fd) }
+    let head: Vec<u8> = got.view_of().to_vec()
+    let text = std.text.from_utf8_lossy(head)
+    let line = text[0..text.find("\r\n") ?? text.len()].clone()
+    let wants = wish(line)
+    if wants is .Status | .Stop {
+        if wants is .Stop { Mac.ask_() }
+        std.sys.Net.send(fd, status(o, state)) ?? ()
+        return std.sys.Net.close_quiet(move fd)
+    }
+    let is_glance = wants is .Glance
+    let q = question(line)
+    let raw = std.os.into_raw(move fd)
+    let until = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        let turn = state.with { mut s =>
+            if s.is_over { return Turn.Over }
+            if is_glance { s.memory.note(q) }
+            if s.phase is .On {
+                Mac.join(raw, DOCKER, head, if is_glance { 0 } else { 1 })
+                return Turn.Joined
+            }
+            if is_glance && s.phase is .Off {
+                if s.memory.answer(q) is .Some(a) { return Turn.Reply(a) }
+            }
+            // One who only glances while it's going off gets the answer as soon as it is.
+            if !(is_glance && s.phase is .Stopping) { s.is_wanted = true }
+            Turn.Wait
+        }
+        match turn {
+            .Joined => return,
+            .Wait => if std.sys.Clock.now() < until {
+                std.time.sleep(std.time.millis(5))
+                continue
+            },
+            _ => (),
+        }
+        let back = std.os.from_raw(raw)
+        if turn is .Reply(a) { std.sys.Net.send(back, a) ?? () } else {
+            std.sys.Net.send(back, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 37\r\nConnection: close\r\n\r\n{\"message\":\"The engine doesn't start\"}") ?? ()
+        }
+        return std.sys.Net.close_quiet(move back)
+    }
+}
+
+/// What the engine says about itself.
+priv fn status(o: Options, state: std.sync.Mutex<State>) -> str needs { Mac } {
+    let (phase, running) = state.with { mut s => (s.phase, s.inside.running) }
+    let is = if Mac.asked() == 1 { "stopping" } else { match phase { .Off => "off", .Starting => "starting", .On => "on", .Stopping => "stopping" } }
+    let body = std.json.encode(Status { version: o.version.clone(), state: is, running })
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+// --- talking to Docker ---
+
+/// Docker's whole answer to a request, or empty.
+priv fn ask(request: str) -> Vec<u8> needs { Mac, std.sys.Net } {
+    let raw = Mac.door(DOCKER)
+    if raw < 0 { [] } else { talk(raw, request) }
+}
+
+/// Sends `request`, and returns all that comes back before the connection ends.
+priv fn talk(raw: i32, request: str) -> Vec<u8> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = std.bytes.Bytes.with_capacity(65536)
+    if (try std.sys.Net.send(fd, request)) is .Ok(_) { while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {} }
+    std.sys.Net.close_quiet(move fd)
+    got.view_of().to_vec()
+}
+
+/// What goes on inside, or nothing when Docker doesn't say.
+priv fn look() -> Option<Inside> needs { Mac, std.sys.Net } {
+    let text = std.text.from_utf8_lossy(ask("GET /containers/json?all=1 HTTP/1.0\r\n\r\n"))
+    let at = text.find("\r\n\r\n") ?? return .None
+    read_inside(text[at + 4..text.len()])
+}
+
+/// Remembers where Linux is, for the fast way to the ports.
+priv fn aim(o: Options) needs { Mac, std.sys.Fs } {
+    let log = std.sys.Fs.read("${o.home}/run/run.log") ?? []
+    Mac.at(c_text(address(std.text.from_utf8_lossy(log))))
+}
+
+/// Keeps `state.inside` right while the engine is on. Docker tells when something happens, so nobody has to ask all the time.
+priv fn watch(o: Options, state: std.sync.Mutex<State>, looking: std.sync.Mutex<bool>, bell: std.sync.Channel<bool>) needs { Mac, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    while !is_over(state) {
+        let raw = if is_on(state) { Mac.door(DOCKER) } else { -1 }
+        if raw < 0 {
+            std.time.sleep(std.time.millis(20))
+            continue
+        }
+        let fd = std.os.from_raw(raw)
+        let got = std.bytes.Bytes.with_capacity(65536)
+        if (try std.sys.Net.send(fd, "GET /events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D HTTP/1.0\r\n\r\n")) is .Ok(_) {
+            while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {
+                got.clear()
+                // Without an answer, it starts over.
+                if !refresh(o, state, looking, 0) { break }
+                let _ = bell.try_send(true)
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// --- memory ---
+
+/// When the Mac is short of memory, it doesn't have to keep what Linux doesn't need. This looks every 5 seconds.
+priv fn help_the_mac(o: Options, state: std.sync.Mutex<State>) needs { Mac, std.sys.Clock } {
+    let packed = Packed {}
+    let next = std.sys.Clock.now()
+    while !is_over(state) {
+        std.time.sleep(std.time.millis(200))
+        if !is_on(state) {
+            packed = Packed {}
+            continue
+        }
+        if std.sys.Clock.now() < next { continue }
+        next = std.sys.Clock.now() + 5_000_000_000
+        let before = Mac.packed(o.mb)
+        if before < LEAST { continue }
+        let mb = packed.to_borrow(before, Mac.free(), o.mb)
+        if mb == 0 { continue }
+        let until = std.sys.Clock.now() + 2_000_000_000
+        Mac.borrow(mb)
+        // It stops when someone needs memory.
+        while Mac.borrowed() < mb && Mac.free() >= SPARE / 2 && std.sys.Clock.now() < until { std.time.sleep(std.time.millis(2)) }
+        Mac.borrow(0)
+        while Mac.borrowed() > 0 && is_on(state) && std.sys.Clock.now() < until + 5_000_000_000 { std.time.sleep(std.time.millis(2)) }
+        packed.rest(before, Mac.packed(o.mb), Mac.free())
+    }
+}
+
+/// Writes down what goes on inside, after `starts` starts of containers, and returns whether Docker said so.
+priv fn refresh(o: Options, state: std.sync.Mutex<State>, looking: std.sync.Mutex<bool>, starts: u64) -> bool needs { Mac, std.sys.Net, std.sys.Fs } {
+    looking.with { mut _l =>
+        let .Some(i) = look() else { return false }
+        aim(o)
+        state.with { mut s =>
+            s.inside = i.clone()
+            s.starts = std.num.max(s.starts, starts)
+        }
+        true
+    }
+}
+
+/// Docker's answer to who starts a container is held back until its ports are open, so this looks inside at once.
+priv fn greet(o: Options, state: std.sync.Mutex<State>, looking: std.sync.Mutex<bool>, bell: std.sync.Channel<bool>) needs { Mac, std.sys.Net, std.sys.Fs } {
+    let known: u64 = 0
+    while !is_over(state) {
+        let n = Mac.starts(known)
+        if n == known { continue }
+        known = n
+        if refresh(o, state, looking, n) { let _ = bell.try_send(true) } else { Mac.started(n) }
+    }
+}
+
+// --- on and off ---
+
+/// Switches the engine on and off, and opens and closes the ports, until someone asks it to stop.
+priv fn keep(o: Options, state: std.sync.Mutex<State>, bell: std.sync.Channel<bool>) -> u8 needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let open: Vec<Port> = []
+    let taken: Vec<Port> = []
+    let watched: Vec<str> = []
+    let failures: u64 = 0
+    // When a container ran last, or Linux came on. A slow start isn't a rest.
+    let ran = std.sys.Clock.now()
+    let looked_ms = std.sys.Clock.wall().ns / 1_000_000
+    loop {
+        if Mac.asked() == 1 { break }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        if has_slept(looked_ms, now_ms) && is_on(state) { knock(WOKE) }
+        looked_ms = now_ms
+        let (phase, is_wanted, inside, starts) = state.with { mut s => (s.phase, s.is_wanted, s.inside.clone(), s.starts) }
+        if inside.running > 0 { ran = std.sys.Clock.now() }
+        let calm_ms = ((std.sys.Clock.now() - ran) / 1_000_000).to_i64()
+        match phase {
+            .On => if Mac.is_on() == 0 {
+                say("Linux stopped by itself.")
+                Mac.drop_it()
+                state.with { mut s =>
+                    s.phase = .Off
+                    s.is_wanted = inside.running > 0
+                    s.inside = Inside {}
+                }
+                continue
+            } else if may_sleep(inside.running, Mac.busy(), std.num.min(Mac.quiet_ms(), calm_ms), o.idle_ms) { rest(state) },
+            _ => if is_wanted {
+                if boot(o, state) {
+                    failures = 0
+                    ran = std.sys.Clock.now()
+                } else {
+                    failures += 1
+                    if failures == 5 {
+                        say("Linux doesn't start. ${o.home}/run/run.log may say why.")
+                        return 1
+                    }
+                }
+                continue
+            },
+        }
+        if inside.folders != watched {
+            watched = inside.folders.clone()
+            let lines = ""
+            for f in watched { lines = "${lines}${f}\n" }
+            Mac.watch(c_text(lines))
+        }
+        for p in missing(open, inside.ports) { Mac.close(p.number, if p.is_udp { 1 } else { 0 }) }
+        open.retain { p => inside.ports.contains(p) }
+        taken.retain { p => inside.ports.contains(p) }
+        for p in missing(inside.ports, open) {
+            let why = Mac.open(p.number, if p.is_udp { 1 } else { 0 }, if p.is_public { 1 } else { 0 })
+            if why == 0 {
+                if p.is_public { say("Port ${p.number} is open to your whole network, because a container asks for 0.0.0.0.") }
+                open.push(p)
+                taken.retain { t => t != p }
+            } else if !taken.contains(p) {
+                taken.push(p)
+                say("Port ${p.number} can't be opened at localhost${if why == 48 { ", because another program has it" } else { " (error ${why})" }}.")
+            }
+        }
+        Mac.started(starts)
+        let _ = bell.recv_timeout(200_000_000)
+    }
+    for p in open { Mac.close(p.number, if p.is_udp { 1 } else { 0 }) }
+    let was_on = is_on(state)
+    state.with { mut s => s.phase = .Stopping }
+    if was_on { switch_off() }
+    Mac.drop_it()
+    0
+}
+
+/// Starts Linux, and returns whether Docker answers.
+priv fn boot(o: Options, state: std.sync.Mutex<State>) -> bool needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let began = std.sys.Clock.now()
+    state.with { mut s => s.phase = .Starting }
+    if start(o, "start.img", "${o.out}/system.img", "run.log") {
+        while std.sys.Clock.now() < began + 30_000_000_000 && Mac.is_on() == 1 && Mac.asked() == 0 {
+            if std.text.from_utf8_lossy(ask("GET /_ping HTTP/1.0\r\n\r\n")).ends_with("OK") && look() is .Some(i) {
+                aim(o)
+                state.with { mut s =>
+                    s.inside = i.clone()
+                    s.is_wanted = false
+                    s.phase = .On
+                }
+                say("On after ${(std.sys.Clock.now() - began) / 1_000_000} ms.")
+                return true
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        if Mac.asked() == 0 { say("Docker didn't answer. Trying again.") }
+    }
+    Mac.drop_it()
+    state.with { mut s => s.phase = .Off }
+    false
+}
+
+/// Switches Linux off because nothing happens, after writing down what those who glance will want to know.
+priv fn rest(state: std.sync.Mutex<State>) needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    // From here on everyone has to wait, so nothing new can start.
+    let asked = state.with { mut s =>
+        if Mac.busy() > 0 { return Option<Vec<str>>.None }
+        s.phase = .Stopping
+        Option<Vec<str>>.Some(s.memory.asked.clone())
+    }
+    let .Some(questions) = asked else { return }
+    let last = look()
+    if !(last is .Some(i) && i.running == 0) {
+        state.with { mut s => s.phase = .On }
+        return
+    }
+    let answers: Vec<(str, Vec<u8>)> = []
+    for q in questions {
+        let a = ask("${q} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        if std.text.from_utf8_lossy(a).starts_with("HTTP/1.1 200") { answers.push((q.clone(), move a)) }
+    }
+    // One who only glanced before may have begun to work on the same connection.
+    if Mac.busy() > 0 || Mac.quiet_ms() < 1000 {
+        state.with { mut s => s.phase = .On }
+        return
+    }
+    knock(TIDY)
+    switch_off()
+    Mac.drop_it()
+    state.with { mut s =>
+        s.memory.answers = answers.clone()
+        s.inside = Inside {}
+        s.phase = .Off
+    }
+    say("Off, because nothing runs.")
+}
+
+/// Opens a door and closes it again, which is all that some of them need.
+priv fn knock(door: u32) needs { Mac, std.sys.Net } {
+    let raw = Mac.door(door)
+    if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Asks Linux to stop all containers and switch itself off, and waits for that.
+priv fn switch_off() needs { Mac, std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 25_000_000_000
+    knock(OFF)
+    while Mac.is_on() == 1 {
+        if std.sys.Clock.now() > until { return say("Linux didn't switch itself off, so it was cut off.") }
+        std.time.sleep(std.time.millis(10))
+    }
+}

@@ -1,0 +1,10 @@
+/// The engine: a small virtual computer with Docker in it. `mac.m` runs it, and `rules.blood` and `main.blood` decide.
+Package {
+    name: "engine"
+    version: "0.1.0"
+    entry: "engine.main"
+    ffi: Ffi {
+        symbols: ["vm_*", "mac_*"]
+        macos: Link { c_sources: ["mac.m", "folders.c", "notice.c"], c_flags: ["-fobjc-arc"], frameworks: ["CoreServices", "Foundation", "Virtualization"] }
+    }
+}

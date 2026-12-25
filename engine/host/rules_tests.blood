@@ -1,0 +1,138 @@
+namespace engine.rules_tests
+
+test "only looking around doesn't wake the engine" {
+    for line in ["GET /containers/json?all=1 HTTP/1.1", "HEAD /_ping HTTP/1.1", "GET /v1.51/containers/json HTTP/1.1", "GET /version HTTP/1.0", "GET /v1.51/info HTTP/1.1"] {
+        assert engine.wish(line) == .Glance
+    }
+    for line in [
+        "POST /containers/create HTTP/1.1", "GET /containers/abc/json HTTP/1.1", "GET /v1.51/containers/abc/logs?follow=1 HTTP/1.1", "DELETE /containers/json HTTP/1.1",
+        "POST /containers/json HTTP/1.1", "GET /images/json HTTP/1.1", "GET /containers/json/../x HTTP/1.1", "GET /v1.51 HTTP/1.1", "GET /", "GET", "", " ", "\u{0}\u{1}",
+        "GET /events HTTP/1.1", "GET /system/df?verbose=1 HTTP/1.1",
+    ] { assert engine.wish(line) == .Work }
+}
+
+test "a question is what's asked, without the version of HTTP" {
+    assert engine.question("GET /containers/json?all=1 HTTP/1.1") == "GET /containers/json?all=1"
+    assert engine.question("HEAD /_ping HTTP/1.0") == "HEAD /_ping"
+    assert engine.target("GET") == "" && engine.target("GET ") == "" && engine.target("GET /x") == "/x"
+}
+
+test "what runs, and the ports it wants" {
+    let i = engine.read_inside("[{\"State\":\"running\",\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\",\"IP\":\"0.0.0.0\"},{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\",\"IP\":\"::\"},{\"PrivatePort\":53,\"PublicPort\":5353,\"Type\":\"udp\"},{\"PrivatePort\":9000,\"Type\":\"tcp\"}]},{\"State\":\"exited\",\"Ports\":[]},{\"State\":\"running\",\"Ports\":[{\"PublicPort\":443,\"Type\":\"tcp\"}]}]")
+    assert i == .Some(engine.Inside { running: 2, ports: [engine.Port { number: 8080, is_public: true }, engine.Port { number: 5353, is_udp: true }, engine.Port { number: 443 }] })
+    assert engine.read_inside("[]") == .Some(engine.Inside {})
+    assert engine.read_inside("[{\"State\":\"exited\"},{\"State\":\"created\"},{\"State\":\"dead\",\"Ports\":null}]") == .Some(engine.Inside {})
+    for state in ["paused", "restarting", "removing", "something new", ""] { assert engine.read_inside("[{\"State\":\"${state}\"}]") == .Some(engine.Inside { running: 1, ports: [] }) }
+    assert engine.read_inside("{\"message\":\"no\"}") is .None && engine.read_inside("") is .None
+}
+
+test "only the Mac's own folders that running containers use are watched" {
+    let i = engine.read_inside("[{\"State\":\"running\",\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/Users/a/x\"},{\"Type\":\"volume\",\"Source\":\"/Users/no\"},{\"Type\":\"bind\",\"Source\":\"/run/docker.sock\"},{\"Type\":\"bind\",\"Source\":\"/\"}]},{\"State\":\"exited\",\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/Users/off\"}]},{\"State\":\"running\",\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/Users/a/x\"},{\"Type\":\"bind\",\"Source\":\"/tmp/y\"}]}]")
+    assert i == .Some(engine.Inside { running: 2, folders: ["/Users/a/x", "/tmp/y"] })
+    for p in ["/Users", "/Volumes/a", "/private/tmp", "/var/folders/z"] { assert engine.is_macs(p) }
+    for p in ["/", "", "/UsersX", "/var/lib", "/private", "/etc/Users"] { assert !engine.is_macs(p) }
+}
+
+test "ports are opened and closed by what's missing" {
+    let (a, b, c) = (engine.Port { number: 1 }, engine.Port { number: 1, is_udp: true }, engine.Port { number: 1, is_public: true })
+    assert engine.missing([a, b, c], [b]) == [a, c] && engine.missing([], [b]).len() == 0 && engine.missing([b], [b]).len() == 0
+}
+
+fn ports_of(ips: Vec<str>) -> Vec<engine.Port> {
+    let all = ""
+    for ip in ips { all = "${all}${if all == "" { "" } else { "," }}{\"PublicPort\":80,\"Type\":\"tcp\",\"IP\":\"${ip}\"}" }
+    (engine.read_inside("[{\"State\":\"running\",\"Ports\":[${all}]}]") ?? engine.Inside {}).ports
+}
+
+test "only who asks for the whole network gets it" {
+    for ip in ["127.0.0.1", "::1", "192.168.1.5", ""] { assert ports_of([ip.clone()]) == [engine.Port { number: 80 }] }
+    let public: Vec<Vec<str>> = [["0.0.0.0", "::"], ["127.0.0.1", "0.0.0.0"], ["::", "127.0.0.1"]]
+    for ips in public { assert ports_of(ips) == [engine.Port { number: 80, is_public: true }] }
+}
+
+test "it only goes off when nothing at all happens" {
+    assert engine.may_sleep(0, 0, 30_000, 30_000)
+    assert !engine.may_sleep(1, 0, 99_000, 30_000) && !engine.may_sleep(0, 1, 99_000, 30_000) && !engine.may_sleep(0, 0, 29_999, 30_000)
+}
+
+test "it remembers the latest questions, each once" {
+    let m = engine.Memory {}
+    for i in 0u64..20 { m.note("GET /${i}") }
+    m.note("GET /10")
+    assert m.asked.len() == engine.MOST && m.asked[0] == "GET /4" && m.asked[15] == "GET /10" && m.asked[14] == "GET /19"
+    m.answers = [("GET /a", [1, 2]), ("GET /b", [3])]
+    assert m.answer("GET /b") == .Some([3]) && m.answer("GET /c") is .None
+}
+
+test "it knows where Linux is, also after a change" {
+    assert engine.address("") == "" && engine.address("[0.31] Docker is up\n[0.5] address\n") == ""
+    assert engine.address("[0.31] Docker is up\r\n[0.49] address 192.168.64.250\r\n") == "192.168.64.250"
+    assert engine.address("[0.49] address 192.168.64.250\r\n[0] address 192.168.64.7\r\nother\r\n") == "192.168.64.7"
+}
+
+test "the engine answers for itself, and passes nothing of that on" {
+    assert engine.wish("GET /hemodock HTTP/1.0") is .Status && engine.wish("POST /hemodock/stop HTTP/1.1") is .Stop
+    // Only exactly that. A mere look mustn't switch anything off.
+    for line in ["GET /hemodock/stop HTTP/1.1", "POST /hemodock HTTP/1.1", "POST /hemodock/stopped HTTP/1.1", "GET /hemodocks HTTP/1.1"] { assert engine.wish(line) is .Work }
+}
+
+priv fn there(version: str, running: u64) -> engine.Status { engine.Status { version: version.clone(), state: "on", running } }
+
+test "an engine from another version goes, unless containers run in it" {
+    assert engine.next("2", there("2", 0)) is .Nothing && engine.next("2", there("2", 3)) is .Nothing
+    assert engine.next("2", there("1", 0)) is .Replace && engine.next("1", there("2", 0)) is .Replace
+    assert engine.next("2", there("1", 1)) is .Ask
+}
+
+test "a long time between two looks means that the Mac slept" {
+    assert !engine.has_slept(1_000, 1_200) && !engine.has_slept(1_000, 6_000) && engine.has_slept(1_000, 6_001)
+    // Someone set the clock back.
+    assert !engine.has_slept(9_000_000, 1_000)
+}
+
+test "Linux tells what it doesn't need when the Mac is short of memory" {
+    // More is packed than the 1,000 MB that Linux uses, so some of it must be free.
+    let p = engine.Packed { left: 1000 }
+    assert p.to_borrow(1127, 3000, 4000) == 0 && p.to_borrow(1128, 3000, 4000) == 2616
+    // Something ends that had 128 MB, but it doesn't matter as long as macOS packs nothing.
+    p.rest(1000, 100, 1000)
+    assert p.to_borrow(127, 1128, 4000) == 0 && p.to_borrow(128, 1127, 4000) == 0 && p.to_borrow(128, 1128, 4000) == 744
+    // Something may have come and gone unseen.
+    p.rest(1000, 100, 1000)
+    assert p.to_borrow(611, 1000, 4000) == 0 && p.to_borrow(612, 1000, 4000) == 616
+    // It's compared with the least since the last time.
+    p.rest(2000, 1000, 1000)
+    assert p.to_borrow(200, 1000, 4000) == 0 && p.to_borrow(712, 1000, 4000) == 616
+    p.rest(1000, 100, 1000)
+    assert p.to_borrow(300, 600, 4000) == 0 && p.to_borrow(300, 728, 4000) == 344
+}
+
+test "nothing happens when Linux just rests" {
+    // A Mac short of memory packs what Linux and Docker themselves use, little by little.
+    let p = engine.Packed {}
+    for packed in 0u32..440 { assert p.to_borrow(packed, 3600 + packed / 10, 4096) == 0 }
+}
+
+test "it asks less often when that's no use" {
+    let p = engine.Packed {}
+    let skips: Vec<u32> = []
+    for i in 1u32..9 {
+        p.rest(i * 1000, i * 1000 - 127, 3000)
+        let n = 0u32
+        while p.to_borrow(i * 1000 + 500, 3000, 3000) == 0 { n += 1 }
+        skips.push(n)
+    }
+    assert skips == [1, 3, 7, 15, 31, 63, 63, 63]
+    p.rest(9000, 8000, 3000)
+    assert p.to_borrow(9000, 3000, 3000) == 2616
+    // Much more that's free is a reason at any time, and a little isn't.
+    for _ in 0..3 { p.rest(9000, 9000, 1000) }
+    assert p.to_borrow(9000, 1500, 3000) == 0 && p.to_borrow(9000, 2000, 3000) == 1616
+}
+
+test "Linux keeps enough free memory" {
+    for (free, mb) in [(0u32, 0u32), (511, 0), (512, 128), (3000, 2616)] {
+        let p = engine.Packed {}
+        assert p.to_borrow(1000, free, 600) == mb
+    }
+}
