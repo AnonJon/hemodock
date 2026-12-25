@@ -15,6 +15,8 @@ pub enum Trouble {
     NotAllowed { path: str }
     /// Docker said no.
     Said { status: u16, message: str }
+    /// Another Docker answers than the one that was looked at.
+    OtherDocker
     /// The answer makes no sense.
     Unreadable { what: str }
     /// The connection broke. `detail` is for whoever looks for the cause.
@@ -28,6 +30,7 @@ pub fn explain(t: Trouble) -> str {
         .WrongHost { host } => "DOCKER_HOST is ${host}, but only a Docker on this computer works (unix://...).",
         .NotAllowed { path } => "You aren't allowed to use Docker at ${path}.",
         .Said { status, message } => "Docker says: ${message} (${status})",
+        .OtherDocker => "Another Docker answers by now, and Hemodock only deletes from the one where you picked.",
         .Unreadable { what } => "Docker's answer about ${what} makes no sense.",
         .Lost { .. } => "Lost the connection to Docker.",
     }
@@ -42,7 +45,7 @@ pub fn places(host: str, home: str) -> Vec<str> fails { Trouble } {
     if host != "" { fail Trouble.WrongHost { host: host.clone() } }
     let all: Vec<str> = ["/var/run/docker.sock"]
     if home != "" {
-        for p in [".orbstack/run/docker.sock", ".docker/run/docker.sock", ".colima/default/docker.sock"] { all.push("${home}/${p}") }
+        for p in [".orbstack/run/docker.sock", ".docker/run/docker.sock", ".colima/default/docker.sock", ".config/colima/default/docker.sock"] { all.push("${home}/${p}") }
     }
     all
 }
@@ -60,6 +63,42 @@ struct RawConfig { tty: bool = false }
 @derive(Copy, std.Json)
 @std.Json(rename_all: "PascalCase")
 struct RawDetails { config: RawConfig }
+
+/// One certain Docker. There can be several on a computer, and which one answers can change when one stops.
+@derive(std.Eq, std.Show)
+pub struct Source {
+    pub place: str = ""
+    /// What it calls itself. No two have the same.
+    pub id: str = ""
+}
+
+@derive(std.Json)
+struct RawInfo { @std.Json(rename: "ID", omit_empty: true) id: str = "" }
+
+/// The first of `places` where something answers.
+pub fn source(places: Vec<str>, stop: std.tasks.CancelToken) -> Source
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let refused = ""
+    for p in places {
+        try { return Source { place: p.clone(), id: id_at(p, stop)? } } catch {
+            e => if e is .NotAllowed { path } {
+                if refused == "" { refused = path.clone() }
+            } else if !(e is .NotRunning) {
+                fail e.clone()
+            },
+        }
+    }
+    if refused != "" { fail Trouble.NotAllowed { path: refused } }
+    fail Trouble.NotRunning
+}
+
+/// What the Docker at `place` calls itself.
+fn id_at(place: str, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let about = whole([place.clone()], "/info", "itself", stop)?
+    let info = try { std.json.decode<RawInfo>(about)? } catch { _ => fail Trouble.Unreadable { what: "itself" }, }
+    info.id
+}
 
 @derive(std.Json)
 struct RawMessage { @std.Json(omit_empty: true) message: str = "" }

@@ -15,19 +15,23 @@ pub fn tell(box: std.sync.Channel<News>, bell: std.os.Fd, move news: News) needs
     let _ = (try std.sys.Net.send(bell, "!")).ok()
 }
 
-/// Asks for the containers and what they use again and again, until `stop`.
-pub fn watch(places: Vec<str>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+/// Asks for the containers and what they use again and again, until `stop`. `engine` is the socket of Hemodock's own engine, or empty when
+/// another Docker is shown.
+pub fn watch(places: Vec<str>, engine: str, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let before: Map<str, hemodock.docker.Sample> = Map.new()
     while !stop.is_cancelled() {
+        if engine != "" { tell(box, bell, if (try hemodock.docker.engine(engine, stop)) is .Ok(e) { News.Engine(e) } else { News.NoEngine }) }
+        let has_answered = true
         let all: Vec<hemodock.docker.Container> = try { hemodock.docker.containers(places, stop)? } catch {
             e => {
+                has_answered = false
                 tell(box, bell, News.NoContainers { why: hemodock.docker.explain(e) })
                 []
             },
         }
+        if has_answered { tell(box, bell, News.Containers(all.clone())) }
         if all.len() > 0 {
-            tell(box, bell, News.Containers(all.clone()))
             let now: Map<str, hemodock.docker.Sample> = Map.new()
             let uses: Vec<Use> = []
             for c in all {
@@ -128,12 +132,12 @@ pub fn clean(places: Vec<str>, chores: std.sync.Channel<Chore>, box: std.sync.Ch
                 let news = try { News.OnDisk(hemodock.docker.disk(places, stop)?) } catch { e => News.NoDisk { why: hemodock.docker.explain(e) }, }
                 tell(box, bell, move news)
             },
-            .Clean(all) => delete_all(places, all, box, bell, stop),
+            .Clean { from, things } => delete_all(from, things, box, bell, stop),
         }
     }
 }
 
-priv fn delete_all(places: Vec<str>, all: Vec<hemodock.docker.Thing>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+priv fn delete_all(from: hemodock.docker.Source, all: Vec<hemodock.docker.Thing>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let left = all.clone()
     let gone: u64 = 0
@@ -144,7 +148,7 @@ priv fn delete_all(places: Vec<str>, all: Vec<hemodock.docker.Thing>, box: std.s
         for t in left {
             if stop.is_cancelled() { return }
             let why = try {
-                hemodock.docker.remove(places, t, stop)?
+                hemodock.docker.remove(from, t, stop)?
                 ""
             } catch { e => hemodock.docker.explain(e), }
             if why == "" {
@@ -163,4 +167,49 @@ priv fn delete_all(places: Vec<str>, all: Vec<hemodock.docker.Thing>, box: std.s
         }
         left = move refused
     }
+}
+
+/// How long the engine may take to stop. It gives containers 15 seconds.
+priv const STOP_NS: u64 = 40_000_000_000
+
+/// Does one errand after another. Returns when `errands` is closed, or `stop` is cancelled. `docker` is where the `docker` command keeps its
+/// settings.
+pub fn tend(h: Home, docker: str, errands: std.sync.Channel<Errand>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    while (try errands.recv()) is .Ok(errand) {
+        if stop.is_cancelled() { return }
+        let (why, is_old) = match errand {
+            .Start => start_engine(h),
+            .Stop => (wait_for_end(h, stop), false),
+            .Restart => {
+                let why = wait_for_end(h, stop)
+                if why == "" { start_engine(h) } else { (why, false) }
+            },
+            .MakeContext => (try { make_context(docker, h.socket())? } catch { e => "That didn't work: ${std.text.show(e)}", }, false),
+        }
+        tell(box, bell, News.Ran { errand, why, is_old })
+    }
+}
+
+/// Sees to it that the engine runs. Returns what went wrong, and whether another version runs that was left alone.
+priv fn start_engine(h: Home) -> (str, bool) needs { std.sys.Process } {
+    let c = std.sys.command("${h.engine}/engine")
+    c.args = ["start", h.data.clone()]
+    c.timeout_ns = 90_000_000_000
+    let out = try { std.sys.Process.run_status(c)? } catch { e => return ("The engine can't be started: ${std.text.show(e)}", false), }
+    if out.status is .Code(0) { return ("", false) }
+    if out.status is .Code(3) { return ("", true) }
+    (if out.stderr.trim() == "" { "The engine doesn't start." } else { out.stderr.trim().clone() }, false)
+}
+
+/// Asks the engine to stop, and waits until it has. Returns what went wrong.
+priv fn wait_for_end(h: Home, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + STOP_NS
+    if (try hemodock.docker.stop_engine(h.socket(), stop)) is .Err(e) { return if e is .NotRunning { "" } else { hemodock.docker.explain(e) } }
+    while std.sys.Clock.now() < until && !stop.is_cancelled() {
+        if (try hemodock.docker.engine(h.socket(), stop)) is .Err(.NotRunning) { return "" }
+        let _ = stop.wait_timeout(50_000_000)
+    }
+    "The engine doesn't stop."
 }

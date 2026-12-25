@@ -1,0 +1,41 @@
+name: release
+
+# Pushing a tag such as v0.1.0 builds the app and publishes it. install.sh gets it from there.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      BLOOD_TEST_TIMEOUT_MS: 120000
+      BLOOD_VERSION: 0.0.19
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag and the app have the same version
+        run: |
+          grep -qx "    version: \"${TAG#v}\"" app/package.blood
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test --release
+      - run: mac/bundle.sh dist
+      - run: python3 mac/install_test.py dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/Hemodock_*_arm64.zip dist/checksums.txt --verify-tag --title "Hemodock ${TAG#v}" --generate-notes

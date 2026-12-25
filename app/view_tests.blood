@@ -236,7 +236,7 @@ test "picking on the disk page and saying yes deletes just that" {
     s.click(area().child("foot").child("clean"))
     assert s.says("Delete 2 things?") && s.says("old-shop_data. Volumes often hold databases") && s.m.take_chore() is .None
     s.click(ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers").child("delete"))
-    assert s.m.take_chore() is .Some(.Clean(all)) && all.len() == 2 && all[0].name == "shop/web:2.3" && all[1].name == "old-shop_data"
+    assert s.m.take_chore() is .Some(.Clean { things: all, .. }) && all.len() == 2 && all[0].name == "shop/web:2.3" && all[1].name == "old-shop_data"
     assert s.says("Deleting… 0 of 2") && !s.says("Pick all")
 }
 
@@ -253,4 +253,69 @@ test "keeping what was picked deletes nothing" {
         }
         assert s.m.take_chore() is .None && s.m.page.picked().len() == 5
     }
+}
+
+priv fn engine_row() -> ui.Id { ui.Id.root().child("all").child("window").child("side").child("engine") }
+
+test "without any Docker, the window asks which one to use" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings {}, .Free) }
+    assert !open(m).says("Which Docker")
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    let s = open(m)
+    assert s.says("Which Docker do you want to use?") && s.says("Hemodock's engine, not chosen") && !s.says("Start it")
+    s.click(area().child("engine").child("ours"))
+    assert s.m.is_leaving && s.m.power.choice is .Ours
+    // A Hemodock without an engine says what it always said.
+    let m = hemodock.Model {}
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    assert open(m).says("No Docker") && !open(m).says("Engine")
+    // So does one whose owner chose another Docker.
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "yours" }, .Free) }
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    assert open(m).says("No Docker") && open(m).says("Engine")
+}
+
+test "the engine page switches it off and on, and says what comes of that" {
+    let m = some()
+    m.power = hemodock.power(hemodock.Settings { engine: "ours" }, .Free)
+    m.hear(hemodock.News.Engine(hemodock.docker.Engine { version: "1", state: "on", running: 5 }))
+    let s = open(m)
+    assert s.says("Hemodock's, on") && !s.says("On, with 5 containers")
+    s.click(engine_row())
+    assert s.says("On, with 5 containers") && s.says("Stop it, with its 5 containers") && s.says("Hemodock's engine, chosen")
+    s.click(area().child("engine").child("state").child("stop"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Stop) && s.says("Stopping…") && !s.says("Stop it")
+    s.m.hear(hemodock.News.Ran { errand: .Stop, why: "", is_old: false })
+    s.m.hear(hemodock.News.NoEngine)
+    s.look()
+    s.click(area().child("engine").child("state").child("start"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Start)
+    s.click(area().child("engine").child("stays").child("change"))
+    assert !s.m.power.stays_on && s.says("its engine stops, and all containers with it")
+    // Another page is one click away.
+    s.click(entry("2"))
+    assert !s.says("When Hemodock closes") && s.m.picked == "2"
+}
+
+test "an engine from before an update is only restarted when its owner says so" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "ours" }, .Free), is_on_engine: true }
+    m.begin(.Start)
+    let _ = m.take_errand()
+    m.hear(hemodock.News.Ran { errand: .Start, why: "", is_old: true })
+    m.hear(hemodock.News.Engine(hemodock.docker.Engine { version: "0", state: "on", running: 1 }))
+    let s = open(m)
+    assert s.m.take_errand() is .None && s.says("still runs the version before") && s.says("Restart it, with its 1 container")
+    s.click(area().child("engine").child("old").child("restart"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Restart)
+    s.m.hear(hemodock.News.Ran { errand: .Restart, why: "", is_old: false })
+    s.look()
+    assert !s.says("the version before")
+}
+
+test "with DOCKER_HOST there's nothing to choose" {
+    let m = some()
+    m.power = hemodock.power(hemodock.Settings { engine: "ours" }, .Fixed)
+    m.is_on_engine = true
+    let s = open(m)
+    assert s.says("DOCKER_HOST says which") && !s.says("The Docker you have")
 }

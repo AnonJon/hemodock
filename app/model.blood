@@ -22,13 +22,20 @@ pub enum News {
     Deleted(Progress)
     /// All that was picked has had its turn. `refused` are the names of what Docker kept, and `why` is its first reason.
     AllDeleted { gone: u64, freed: u64, refused: Vec<str>, why: str }
+    /// How Hemodock's own engine is.
+    Engine(hemodock.docker.Engine)
+    /// It doesn't answer.
+    NoEngine
+    /// `errand` is done, or not. `why` is what there is to say about it, and `is_old` that another version runs and was left alone.
+    Ran { errand: Errand, why: str, is_old: bool }
 }
 
 /// Work on the disk, which can take long.
 @derive(std.Eq, std.Show)
 pub enum Chore {
     Look
-    Clean(Vec<hemodock.docker.Thing>)
+    /// Deletes `things` from the Docker that they were found in.
+    Clean { from: hemodock.docker.Source, things: Vec<hemodock.docker.Thing> }
 }
 
 /// How much of the computer one container uses.
@@ -85,6 +92,11 @@ pub enum Msg {
     Clean
     /// Yes, it can.
     CleanNow
+    ShowEngine
+    Choose { choice: Choice }
+    /// Does it at once.
+    Run { errand: Errand }
+    ToggleStaysOn
 }
 
 pub struct Model {
@@ -120,6 +132,13 @@ pub struct Model {
     page: Page = Page {}
     /// The next work on the disk, until someone takes it.
     chore: Option<Chore> = .None
+    power: Power = Power {}
+    /// The page about the engine is in view.
+    is_on_engine: bool = false
+    /// Work on the engine, until someone takes it.
+    errand: Option<Errand> = .None
+    /// Someone chose another Docker, so everything has to start over with that one.
+    is_leaving: bool = false
 }
 
 /// Heights in points, which the window and the scrolling have to agree on.
@@ -150,6 +169,25 @@ pub fn Model.take_chore(mut m: Model) -> Option<Chore> {
     let chore = m.chore.clone()
     m.chore = .None
     chore
+}
+
+pub fn Model.take_errand(mut m: Model) -> Option<Errand> {
+    let errand = m.errand
+    m.errand = .None
+    errand
+}
+
+/// Whether the page about the engine shows. It also does when there's no Docker and nobody chose one yet.
+pub fn Model.shows_engine(m: Model) -> bool { m.is_on_engine || m.power.room is .Free && !m.power.is_chosen && m.trouble != "" && !m.is_on_disk }
+
+/// Begins `errand`, unless there's another one.
+pub fn Model.begin(mut m: Model, errand: Errand) {
+    if m.power.doing is .Some(_) || !(m.power.choice is .Ours) { return }
+    m.power.trouble = ""
+    m.power.doing = .Some(errand)
+    if errand is .Start | .Restart { m.power.is_wanted = true }
+    if errand is .Stop { m.power.is_wanted = false }
+    m.errand = .Some(errand)
 }
 
 /// How tall the list on the disk page is.
@@ -249,6 +287,15 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.page.outcome = outcome(gone, freed, refused, why)
             m.look()
         },
+        .Engine(now) => m.power.hear(now),
+        .NoEngine => if m.power.miss() { m.begin(.Start) },
+        .Ran { errand, why, is_old } => {
+            m.power.doing = .None
+            if errand is .MakeContext { m.power.context = why.clone() } else {
+                m.power.trouble = why.clone()
+                m.power.is_old = is_old
+            }
+        },
     }
 }
 
@@ -262,10 +309,12 @@ pub fn Model.change(mut m: Model, msg: Msg) {
         },
         .Pick { id } => {
             m.is_on_disk = false
+            m.is_on_engine = false
             m.pick(id)
         },
         .ShowDisk => {
             m.is_on_disk = true
+            m.is_on_engine = false
             m.asks_about = ""
             if !m.page.has_looked { m.look() }
         },
@@ -280,7 +329,7 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             if m.page.is_asking && all.len() > 0 && m.page.deleting is .None {
                 m.page.deleting = .Some(Progress { done: 0, of: all.len() })
                 m.page.outcome = ""
-                m.chore = .Some(.Clean(move all))
+                m.chore = .Some(.Clean { from: m.page.disk.from.clone(), things: move all })
             }
             m.page.is_asking = false
         },
@@ -289,8 +338,21 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             let at = (m.containers.find_index { c => c.id == m.picked } ?? 0).to_i64() + by
             let last = m.containers.len().to_i64() - 1
             m.is_on_disk = false
+            m.is_on_engine = false
             m.pick(m.containers[std.num.max(0i64, std.num.min(at, last)).to_u64()].id.clone())
         },
+        .ShowEngine => {
+            m.is_on_engine = true
+            m.is_on_disk = false
+            m.asks_about = ""
+        },
+        .Choose { choice } => if m.power.room is .Free {
+            m.is_leaving = choice != m.power.choice
+            m.power.choice = choice
+            m.power.is_chosen = true
+        },
+        .Run { errand } => m.begin(errand),
+        .ToggleStaysOn => m.power.stays_on = !m.power.stays_on,
         .Search { query } => m.log.search(query),
         .Do { id, action } => if action is .Delete {
             if m.actions(id).contains(.Delete) { m.asks_about = id.clone() }

@@ -3,3 +3,5 @@
 *.obj
 # The app.
 /hemodock
+# What mac/bundle.sh makes.
+/dist/

@@ -6,7 +6,9 @@ priv fn on_disk() -> hemodock.Model {
     let m = hemodock.demo_model()
     m.change(hemodock.Msg.ShowDisk)
     assert m.take_chore() == .Some(hemodock.Chore.Look)
-    m.hear(hemodock.News.OnDisk(hemodock.demo_disk()))
+    let disk = hemodock.demo_disk()
+    disk.from = hemodock.docker.Source { place: "/ada.sock", id: "ada" }
+    m.hear(hemodock.News.OnDisk(move disk))
     m
 }
 
@@ -75,7 +77,7 @@ test "only a yes to the question deletes, and it deletes exactly what's picked" 
     m.change(hemodock.Msg.Clean)
     m.change(hemodock.Msg.CleanNow)
     let all = hemodock.demo_disk().things
-    assert m.take_chore() == .Some(hemodock.Chore.Clean([all[1].clone(), all[7].clone()]))
+    assert m.take_chore() == .Some(hemodock.Chore.Clean { from: hemodock.docker.Source { place: "/ada.sock", id: "ada" }, things: [all[1].clone(), all[7].clone()] })
     // Until it's done, nothing else happens to the disk.
     m.change(hemodock.Msg.Toggle { thing: 2 })
     m.change(hemodock.Msg.PickNothing)

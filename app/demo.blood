@@ -9,7 +9,8 @@ priv fn made_up(id: str, name: str, image: str, state: hemodock.docker.State, st
 }
 
 pub fn demo_model() -> Model {
-    let m = Model {}
+    let m = Model { power: power(Settings { engine: "ours" }, .Free) }
+    demo_run(mut m, .Start)
     m.hear(News.Containers([
         made_up("1", "shop-web-1", "shop/web:2.4", .Running, "Up 3 days", "shop", [8080]),
         made_up("2", "shop-api-1", "shop/api:2.4", .Running, "Up 3 days (healthy)", "shop", [8081]),
@@ -27,6 +28,13 @@ pub fn demo_model() -> Model {
     ]))
     if m.take_job() is .Some(job) { demo_log(mut m, job) }
     m
+}
+
+/// Does it to a made-up engine, at once.
+pub fn demo_run(mut m: Model, errand: Errand) {
+    if errand is .Stop { m.power.now = .None }
+    if errand is .Start | .Restart { m.hear(News.Engine(hemodock.docker.Engine { version: "0.1.0", state: "on", running: 5 })) }
+    m.hear(News.Ran { errand, why: if errand is .MakeContext { "This one is made up, so nothing was added." } else { "" }, is_old: false })
 }
 
 /// Does it to a made-up container, at once.
@@ -70,7 +78,7 @@ pub fn demo_disk() -> hemodock.docker.Disk {
 pub fn demo_clean(mut m: Model, chore: Chore) {
     match chore {
         .Look => m.hear(News.OnDisk(if m.page.has_looked { m.page.disk.clone() } else { demo_disk() })),
-        .Clean(all) => {
+        .Clean { things: all, .. } => {
             let disk = m.page.disk.clone()
             for t in all {
                 disk.things.retain { x => x.id != t.id }

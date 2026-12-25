@@ -1,0 +1,157 @@
+/// Hemodock's own engine: where it is, whether to use it, and starting it. It never changes another Docker, the socket at
+/// `/var/run/docker.sock`, the `docker` command or which Docker that uses.
+namespace hemodock
+
+/// Which Docker the window shows.
+@derive(Copy, std.Eq, std.Show)
+pub enum Choice { Ours, Yours }
+
+/// What there is to choose.
+@derive(Copy, std.Eq, std.Show)
+pub enum Room {
+    /// This Hemodock came without an engine.
+    NoEngine
+    /// `DOCKER_HOST` says which Docker to use.
+    Fixed
+    Free
+}
+
+/// What stays when the window closes.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Settings {
+    /// `ours`, `yours`, or empty when nobody chose yet.
+    @std.Json(omit_empty: true) pub engine: str = ""
+    /// The engine stays on when Hemodock closes, as long as containers run.
+    @std.Json(omit_empty: true) pub stays_on: Option<bool> = .None
+}
+
+/// Where everything of the engine is.
+@derive(std.Eq, std.Show)
+pub struct Home {
+    /// The folder with the engine itself, or empty when this Hemodock came without one.
+    pub engine: str = ""
+    /// The folder with everything that has to stay: the settings, and what containers, images and volumes hold.
+    pub data: str = ""
+}
+
+pub fn Home.socket(h: Home) -> str { "${h.data}/run/docker.sock" }
+
+/// Something to do about the engine.
+@derive(Copy, std.Eq, std.Show)
+pub enum Errand {
+    Start
+    /// Switches it off, and leaves it off.
+    Stop
+    /// The same, and then starts the one that came with this Hemodock.
+    Restart
+    /// Lets the `docker` command find it, when asked to.
+    MakeContext
+}
+
+/// What the window knows about the engine.
+@derive(std.Eq, std.Show)
+pub struct Power {
+    pub room: Room = .NoEngine
+    pub choice: Choice = .Yours
+    /// Someone made that choice.
+    pub is_chosen: bool = false
+    pub stays_on: bool = true
+    /// How it is, unless it doesn't answer.
+    pub now: Option<hemodock.docker.Engine> = .None
+    /// It's meant to be on, so it's started again if it ends by itself.
+    pub is_wanted: bool = false
+    pub doing: Option<Errand> = .None
+    /// It's from another version of Hemodock, and containers run in it.
+    pub is_old: bool = false
+    pub trouble: str = ""
+    /// How making the context went.
+    pub context: str = ""
+    /// How often it was started again without having been on in between.
+    pub tries: u64 = 0
+}
+
+/// The most times to start it again by itself.
+priv const TRIES: u64 = 3
+
+/// What the window starts with.
+pub fn power(settings: Settings, room: Room) -> Power {
+    let is_ours = room is .Free && settings.engine == "ours"
+    Power { room, choice: if is_ours { .Ours } else { .Yours }, is_chosen: is_ours || settings.engine == "yours", stays_on: settings.stays_on ?? true, is_wanted: is_ours }
+}
+
+pub fn Power.settings(p: Power) -> Settings {
+    Settings { engine: if !p.is_chosen { "" } else if p.choice is .Ours { "ours" } else { "yours" }, stays_on: .Some(p.stays_on) }
+}
+
+/// It answered.
+pub fn Power.hear(mut p: Power, now: hemodock.docker.Engine) {
+    if now.state == "on" || now.state == "off" { p.tries = 0 }
+    p.now = .Some(now.clone())
+}
+
+/// It didn't answer. Returns whether to start it again: only when it's meant to be on, and not again and again.
+pub fn Power.miss(mut p: Power) -> bool {
+    p.now = .None
+    if !p.is_wanted || p.doing is .Some(_) || p.tries >= TRIES { return false }
+    p.tries += 1
+    true
+}
+
+/// How the engine is, in a sentence.
+pub fn power_text(p: Power) -> str {
+    match p.doing {
+        .Some(.Start) => return "Starting…",
+        .Some(.Stop) => return "Stopping…",
+        .Some(.Restart) => return "Restarting…",
+        _ => (),
+    }
+    let .Some(now) = p.now else { return if p.trouble != "" { p.trouble.clone() } else { "Off" } }
+    match now.state {
+        "on" => if now.running == 0 { "On" } else { "On, with ${running(now.running)}" },
+        "off" => "Asleep, because no container runs. It wakes up by itself.",
+        "stopping" => "Stopping…",
+        _ => "Starting…",
+    }
+}
+
+/// `1 container`, or `2 containers`.
+pub fn running(n: u64) -> str { if n == 1 { "1 container" } else { "${commas(n)} containers" } }
+
+// --- on the disk ---
+
+/// Where the engine and its data are. `program` is where Hemodock itself is: in the app, the engine is next to it. `user` is the user's own
+/// folder. What's in `other` goes first, except what's empty.
+pub fn home(program: str, user: str, other: Home) -> Home needs { std.sys.Fs } {
+    let folder = if other.engine != "" { other.engine.clone() } else { "${program[0..(program.rfind("/") ?? 0)]}/../Resources/engine" }
+    let is_there = std.sys.Fs.exists("${folder}/engine") ?? false
+    Home { engine: if is_there { folder } else { "" }, data: if other.data != "" { other.data.clone() } else { "${user}/Library/Application Support/Hemodock" } }
+}
+
+/// What was saved, or what's usual when there's nothing or it makes no sense.
+pub fn load(h: Home) -> Settings needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${h.data}/settings.json") ?? [])
+    (try std.json.decode<Settings>(text)).ok() ?? Settings {}
+}
+
+pub fn save(h: Home, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(h.data)?
+    std.sys.write_text("${h.data}/settings.json", std.json.encode(s))?
+}
+
+/// The folder of the context `hemodock`. Docker names it after the SHA-256 of that name.
+priv const CONTEXT: str = "contexts/meta/8b5472aecd2090542bb6e18706b533c39f9312666779953d4c286f4a931df79a"
+
+/// Tells the `docker` command about the engine at `socket`, under the name `hemodock`. Which Docker it uses doesn't change. `folder` is where the
+/// command keeps its settings. Returns what to say about it.
+pub fn make_context(folder: str, socket: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "${folder}/${CONTEXT}"
+    let want = "{\"Name\":\"hemodock\",\"Metadata\":{\"Description\":\"Hemodock's engine\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode("unix://${socket}")},\"SkipTLSVerify\":false}}}"
+    if std.sys.Fs.exists("${place}/meta.json")? {
+        let there = std.text.from_utf8_lossy(std.sys.Fs.read("${place}/meta.json")?)
+        if there != want { return "There's another context named hemodock already, and it stays as it is." }
+    } else {
+        std.sys.Fs.make_dir_all(place)?
+        std.sys.write_text("${place}/meta.json", want)?
+    }
+    "Made. Use it with: docker --context hemodock ps"
+}

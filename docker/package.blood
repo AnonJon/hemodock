@@ -1,4 +1,4 @@
-/// `hemodock.docker`: reads containers and logs from Docker on this computer. It can only ask, not change anything.
+/// `hemodock.docker`: talks to Docker on this computer. Only `act.blood` in it changes anything.
 Package {
     name: "hemodock.docker"
     version: "0.1.0"

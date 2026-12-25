@@ -35,16 +35,24 @@ pub fn act(places: Vec<str>, id: str, action: Action, stop: std.tasks.CancelToke
     }
 }
 
+/// Asks Hemodock's own engine at `place` to stop its containers and end. It answers at once, and is gone some seconds later. Another
+/// Docker doesn't know this question, and says no.
+pub fn stop_engine(place: str, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } { change([place.clone()], .Post, "/hemodock/stop", stop)? }
+
 @derive(std.Json)
 @std.Json(rename_all: "PascalCase")
 struct RawNames { @std.Json(omit_empty: true) repo_tags: Option<Vec<str>> = .None }
 
 /// Deletes `t` from the disk for good. Docker refuses when a container needs it, and nothing here insists. It's fine when it was
 /// gone already.
-pub fn remove(places: Vec<str>, t: Thing, stop: std.tasks.CancelToken)
+pub fn remove(from: Source, t: Thing, stop: std.tasks.CancelToken)
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    if !(t.kind is .BuildCache) && !is_plain(t.id) { fail Trouble.Unreadable { what: "the name of what to delete" } }
+    // Another Docker can have a volume with the same name, and other data in it.
+    if id_at(from.place, stop)? != from.id { fail Trouble.OtherDocker }
+    let places: Vec<str> = [from.place.clone()]
     if t.kind is .BuildCache { return change(places, .Post, "/build/prune?all=1", stop)? }
-    if !is_plain(t.id) { fail Trouble.Unreadable { what: "the name of what to delete" } }
     if t.kind is .Volume { return drop_(places, "/volumes/${t.id}", stop)? }
     let about = try { whole(places, "/images/${t.id}/json", "the image", stop)? } catch { e => return unless_gone(e)?, }
     let names = (try std.json.decode<RawNames>(about)).ok() ?? RawNames {}

@@ -7,14 +7,19 @@ enum Window { Main }
 /// How many batches of news the window reads before it draws again.
 priv const AT_ONCE: u64 = 64
 
+/// The same as in `package.blood`. `mac/bundle.sh` checks that.
+priv const VERSION: str = "0.1.0"
+
 priv const HELP: str = "Usage: hemodock [--demo]
 
 Shows the containers on this computer, their logs and what they use. Starts and stops them, and cleans up the disk.
 
-  --demo   shows made-up containers, without Docker
-  --help   shows this
+  --demo      shows made-up containers, without Docker
+  --version   shows the version
+  --help      shows this
 
-It looks for Docker where OrbStack, Docker Desktop and Colima put it, or where DOCKER_HOST says."
+It looks for Docker where OrbStack, Docker Desktop and Colima put it, or where DOCKER_HOST says. The app also has an engine of its own, and
+asks which one to use."
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
@@ -28,17 +33,26 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln(HELP)
                     return 0
                 },
+                "--version" => {
+                    std.sys.Stdio.eprintln("hemodock ${VERSION}")
+                    return 0
+                },
                 _ => (),
             }
         }
         if is_demo { return show_demo() }
-        let places = try { hemodock.docker.places(std.sys.Env.var("DOCKER_HOST") ?? "", std.sys.Env.var("HOME") ?? "")? } catch {
+        let user = std.sys.Env.var("HOME") ?? ""
+        let docker_host = std.sys.Env.var("DOCKER_HOST") ?? ""
+        let yours = try { hemodock.docker.places(docker_host, user)? } catch {
             e => {
                 std.sys.Stdio.eprintln(hemodock.docker.explain(e))
                 return 1
             },
         }
-        try { show(places)? } catch {
+        // The tests set the two HEMODOCK ones.
+        let h = home(std.sys.Process.self_path() ?? "", user, Home { engine: std.sys.Env.var("HEMODOCK_ENGINE") ?? "", data: std.sys.Env.var("HEMODOCK_HOME") ?? "" })
+        let room: Room = if h.engine == "" { .NoEngine } else if docker_host != "" { .Fixed } else { .Free }
+        try { show(yours, h, std.sys.Env.var("DOCKER_CONFIG") ?? "${user}/.docker", power(load(h), room))? } catch {
             e => {
                 std.sys.Stdio.eprintln("hemodock: ${std.text.show(e)}")
                 1
@@ -47,7 +61,29 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn show(places: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+/// Shows the window until it's closed. `yours` is where Docker could be when it's not Hemodock's own engine that is shown.
+priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
+    let r = ui.app.Runner.open<Window, Msg>()
+    defer r.close()
+    let m = Model { power: first.clone() }
+    let ours: Vec<str> = [h.socket()]
+    loop {
+        let is_ours = m.power.choice is .Ours
+        if is_ours { m.begin(.Start) }
+        if is_ours { show_one(mut r, mut m, ours, h, docker)? } else { show_one(mut r, mut m, yours, h, docker)? }
+        if !m.is_leaving {
+            // Its containers stop with it, so only when that's what was chosen.
+            if is_ours && !m.power.stays_on { scope { let _ = (try hemodock.docker.stop_engine(h.socket(), std.tasks.scope_token())).ok() } }
+            return 0
+        }
+        m = Model { width: m.width, height: m.height, power: power(m.power.settings(), .Free), is_on_engine: true }
+    }
+}
+
+/// Shows one Docker, until the window closes or someone chooses the other one.
+priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<str>, h: Home, docker: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
     let (ear, bell) = std.sys.Unix.pair_nonblocking()?
     defer { std.sys.Net.close(move ear) ?? () }
     defer { std.sys.Net.close(move bell) ?? () }
@@ -59,31 +95,34 @@ priv fn show(places: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.
     defer std.sync.Channel.release(move chores)
     let orders = std.sync.Channel.new<Order>(0)
     defer std.sync.Channel.release(move orders)
+    let errands = std.sync.Channel.new<Errand>(0)
+    defer std.sync.Channel.release(move errands)
+    let engine = if m.power.choice is .Ours { h.socket() } else { "" }
     scope {
         let stop = std.tasks.scope_token()
         let workers = fork { work(places, orders, box, bell, stop) }
-        let watcher = fork { watch(places, box, bell, stop) }
+        let watcher = fork { watch(places, engine, box, bell, stop) }
         let reader = fork { read_logs(places, jobs, box, bell) }
         let cleaner = fork { clean(places, chores, box, bell, stop) }
-        run(box, jobs, orders, chores, ear)
+        let keeper = fork { tend(h, docker, errands, box, bell, stop) }
+        run(mut r, mut m, h, box, jobs, orders, chores, errands, ear)
         // Everyone who waits for the window has to hear that it's gone.
         jobs.close()
         orders.close()
         chores.close()
+        errands.close()
         box.close()
         stop.cancel()
         std.tasks.Task.join_ok(move watcher)
         std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join_ok(move workers)
         std.tasks.Task.join_ok(move cleaner)
+        std.tasks.Task.join_ok(move keeper)
     }
-    0
 }
 
-priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, ear: std.os.Fd) needs { std.sys.Net, ui.WindowHost } {
-    let r = ui.app.Runner.open<Window, Msg>()
-    defer r.close()
-    let m = Model {}
+priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, errands: std.sync.Channel<Errand>, ear: std.os.Fd) needs { std.sys.Net, std.sys.Fs, ui.WindowHost } {
+    let saved = m.power.settings()
     let heard = std.bytes.Bytes.with_capacity(256)
     loop {
         let goes_on = r.next(mut m,
@@ -107,8 +146,13 @@ priv fn run(box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, orders: st
                 if m.take_job() is .Some(job) { let _ = jobs.try_send(move job) }
                 if m.take_order() is .Some(order) { let _ = orders.try_send(move order) }
                 if m.take_chore() is .Some(chore) { let _ = chores.try_send(move chore) }
+                if m.take_errand() is .Some(errand) { let _ = errands.try_send(errand) }
             })
-        if !goes_on { return }
+        if m.power.settings() != saved {
+            saved = m.power.settings()
+            if (try save(h, saved)) is .Err(e) { m.power.trouble = "Your choice couldn't be saved: ${std.text.show(e)}" }
+        }
+        if !goes_on || m.is_leaving { return }
     }
 }
 
@@ -138,6 +182,7 @@ priv fn show_demo() -> u8 needs { ui.WindowHost } {
                 if m.take_job() is .Some(job) { demo_log(mut m, job) }
                 if m.take_order() is .Some(order) { demo_act(mut m, order) }
                 if m.take_chore() is .Some(chore) { demo_clean(mut m, chore) }
+                if m.take_errand() is .Some(errand) { demo_run(mut m, errand) }
             })
         if !goes_on { return 0 }
     }

@@ -1,0 +1,122 @@
+/// The choice between Hemodock's own engine and another Docker, and what's kept about it.
+namespace hemodock.engine_tests
+
+priv fn now(state: str, running: u64) -> hemodock.docker.Engine { hemodock.docker.Engine { version: "1", state: state.clone(), running } }
+
+/// A window that shows Hemodock's own engine.
+priv fn ours() -> hemodock.Model { hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "ours" }, .Free) } }
+
+test "Hemodock's own engine is only used when someone chose it" {
+    for (chosen, room, want) in [("", hemodock.Room.Free, false), ("ours", hemodock.Room.Free, true), ("ours", hemodock.Room.NoEngine, false), ("ours", hemodock.Room.Fixed, false), ("yours", hemodock.Room.Free, false), ("nonsense", hemodock.Room.Free, false)] {
+        let p = hemodock.power(hemodock.Settings { engine: chosen.clone() }, room)
+        assert (p.choice is .Ours) == want && p.is_wanted == want && p.stays_on
+    }
+    // What was chosen isn't forgotten, but a Hemodock without an engine doesn't make it up.
+    let p = hemodock.power(hemodock.Settings { engine: "ours", stays_on: .Some(false) }, .Free)
+    assert p.settings() == hemodock.Settings { engine: "ours", stays_on: .Some(false) }
+    assert hemodock.power(hemodock.Settings {}, .Free).settings().engine == ""
+}
+
+test "choosing the other one starts everything over, and choosing the same doesn't" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings {}, .Free) }
+    m.change(hemodock.Msg.Choose { choice: .Yours })
+    assert !m.is_leaving && m.power.settings().engine == "yours"
+    m.change(hemodock.Msg.Choose { choice: .Ours })
+    assert m.is_leaving && m.power.settings().engine == "ours"
+    // With DOCKER_HOST, or without an engine, there's nothing to choose.
+    for room in [hemodock.Room.Fixed, hemodock.Room.NoEngine] {
+        let m = hemodock.Model { power: hemodock.power(hemodock.Settings {}, room) }
+        m.change(hemodock.Msg.Choose { choice: .Ours })
+        assert !m.is_leaving && m.power.choice is .Yours
+    }
+}
+
+test "another Docker is never started or stopped" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "yours" }, .Free) }
+    for errand in [hemodock.Errand.Start, hemodock.Errand.Stop, hemodock.Errand.Restart, hemodock.Errand.MakeContext] {
+        m.change(hemodock.Msg.Run { errand })
+        assert m.take_errand() is .None && m.power.doing is .None
+    }
+    m.hear(hemodock.News.NoEngine)
+    assert m.take_errand() is .None
+}
+
+test "an engine that ends by itself is started again, but not forever" {
+    let m = ours()
+    for _ in 0..3 {
+        m.hear(hemodock.News.NoEngine)
+        // Not while it's being started already.
+        m.hear(hemodock.News.NoEngine)
+        assert m.take_errand() == .Some(hemodock.Errand.Start) && m.take_errand() is .None
+        m.hear(hemodock.News.Ran { errand: .Start, why: "no", is_old: false })
+    }
+    m.hear(hemodock.News.NoEngine)
+    assert m.take_errand() is .None && hemodock.power_text(m.power) == "no"
+    // Once it was on, it has three new chances.
+    m.hear(hemodock.News.Engine(now("on", 0)))
+    m.hear(hemodock.News.NoEngine)
+    assert m.take_errand() == .Some(hemodock.Errand.Start)
+}
+
+test "an engine that was switched off stays off" {
+    let m = ours()
+    m.hear(hemodock.News.Engine(now("on", 2)))
+    m.change(hemodock.Msg.Run { errand: .Stop })
+    // One thing at a time.
+    m.change(hemodock.Msg.Run { errand: .Start })
+    assert m.take_errand() == .Some(hemodock.Errand.Stop) && m.take_errand() is .None && hemodock.power_text(m.power) == "Stopping…"
+    m.hear(hemodock.News.Ran { errand: .Stop, why: "", is_old: false })
+    for _ in 0..5 { m.hear(hemodock.News.NoEngine) }
+    assert m.take_errand() is .None && hemodock.power_text(m.power) == "Off"
+    m.change(hemodock.Msg.Run { errand: .Start })
+    assert m.take_errand() == .Some(hemodock.Errand.Start) && m.power.is_wanted
+}
+
+test "it says how the engine is" {
+    let m = ours()
+    for (state, n, want, short) in [("on", 0u64, "On", "Hemodock's, on"), ("on", 1u64, "On, with 1 container", "Hemodock's, on"), ("off", 0u64, "Asleep, because no container runs. It wakes up by itself.", "Hemodock's, asleep"), ("starting", 0u64, "Starting…", "Hemodock's, busy"), ("stopping", 3u64, "Stopping…", "Hemodock's, busy")] {
+        m.hear(hemodock.News.Engine(now(state, n)))
+        assert hemodock.power_text(m.power) == want && hemodock.which(m.power) == short
+    }
+    assert hemodock.stop_text(m.power, "Restart") == "Restart it, with its 3 containers"
+    assert hemodock.which(hemodock.Power {}) == "yours"
+}
+
+test "the settings survive, and nonsense is no trouble" {
+    provide { std.sys.MemFs } {
+        let h = hemodock.Home { engine: "", data: "/home/a b/Hemodock" }
+        assert hemodock.load(h) == hemodock.Settings {}
+        let s = hemodock.Settings { engine: "ours", stays_on: .Some(false) }
+        hemodock.save(h, s)?
+        assert hemodock.load(h) == s
+        for text in ["", "{", "[]", "{\"engine\":3}"] {
+            std.sys.write_text("${h.data}/settings.json", text)?
+            assert hemodock.load(h) == hemodock.Settings {}
+        }
+        // One from a later version, with more in it.
+        std.sys.write_text("${h.data}/settings.json", "{\"engine\":\"ours\",\"more\":1}")?
+        assert hemodock.load(h).engine == "ours"
+    }
+}
+
+test "the engine is next to the program, unless someone says otherwise" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/x")?
+        std.sys.write_text("/x/engine", "")?
+        assert hemodock.home("/A/B.app/Contents/MacOS/hemodock", "/u", hemodock.Home {}) == hemodock.Home { engine: "", data: "/u/Library/Application Support/Hemodock" }
+        assert hemodock.home("/A/hemodock", "/u", hemodock.Home { engine: "/x", data: "/d" }) == hemodock.Home { engine: "/x", data: "/d" }
+        assert hemodock.home("", "", hemodock.Home { engine: "/y" }).engine == ""
+    }
+}
+
+test "the context is added once, and one that's somebody else's stays" {
+    provide { std.sys.MemFs } {
+        let place = "/c/contexts/meta/8b5472aecd2090542bb6e18706b533c39f9312666779953d4c286f4a931df79a/meta.json"
+        for _ in 0..2 { assert hemodock.make_context("/c", "/d/a \"b\"/docker.sock")?.starts_with("Made.") }
+        assert std.sys.Fs.read_text(place)?.contains("\"Host\":\"unix:///d/a \\\"b\\\"/docker.sock\"")
+        assert hemodock.make_context("/c", "/other")?.starts_with("There's another")
+        assert !std.sys.Fs.read_text(place)?.contains("/other")
+        // Which one the command uses is in this file.
+        assert !std.sys.Fs.exists("/c/config.json")?
+    }
+}

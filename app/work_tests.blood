@@ -45,6 +45,9 @@ priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
         .Ok(.NoDisk { why }) => why.clone(),
         .Ok(.Deleted(p)) => "${p.done} of ${p.of}",
         .Ok(.AllDeleted { gone, freed, refused, why }) => "${gone} gone, ${freed} freed, ${refused.len()} refused: ${why}",
+        .Ok(.Engine(e)) => "engine ${e.state} with ${e.running}",
+        .Ok(.NoEngine) => "no engine",
+        .Ok(.Ran { errand, why, is_old }) => "${std.text.show(errand)} ran${why}${if is_old { ", old" } else { "" }}",
         .Err(_) => "nothing",
     }
 }
@@ -91,7 +94,7 @@ test "the containers are asked for again and again, also when Docker isn't there
         defer std.sync.Channel.release(move box)
         scope {
             let stop = std.tasks.scope_token()
-            let watcher = fork { hemodock.watch([path.clone()], box, bell, stop) }
+            let watcher = fork { hemodock.watch([path.clone()], "", box, bell, stop) }
             assert next(box).starts_with("Docker isn't running.")
             let listener = std.sys.Unix.listen(path, 8) ?? { std.tasks.Task.join_ok(move watcher); return }
             let docker = fork { pretend(listener, 4)? }
@@ -105,6 +108,39 @@ test "the containers are asked for again and again, also when Docker isn't there
             std.sys.Net.close(move listener) ?? ()
         }
         std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+/// Gives one answer after another, whatever is asked.
+priv fn answer(listener: std.os.Fd, bodies: Vec<str>) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    for body in bodies {
+        let c = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let _ = heard(c)
+        std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    }
+}
+
+test "having no containers is news too, and the engine is asked how it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "/tmp/hemodock-app-${std.sys.Clock.now()}.sock"
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Fs.remove(path) ?? () }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(64)
+        defer std.sync.Channel.release(move box)
+        scope {
+            let stop = std.tasks.scope_token()
+            let watcher = fork { hemodock.watch([path.clone()], path, box, bell, stop) }
+            let docker = fork { answer(listener, ["{\"version\":\"1\",\"state\":\"off\",\"running\":0}", "[]"])? }
+            assert next(box) == "engine off with 0" && next(box) == "containers 0"
+            stop.cancel()
+            std.tasks.Task.join_ok(move watcher)
+            let _ = std.tasks.Task.join(move docker)
+        }
     }
 }
 
@@ -198,11 +234,12 @@ test "what Docker refuses gets another turn while others go, and then it's told"
         scope {
             let stop = std.tasks.scope_token()
             // Each image is asked about before it's deleted: three at first, then two, then only the one that never goes.
-            let docker = fork { picky(listener, 13) ?? [] }
+            // Docker is asked who it is before each of the six, and before the look at the end.
+            let docker = fork { picky(listener, 20) ?? [] }
             let cleaner = fork { hemodock.clean([path.clone()], chores, box, bell, stop) }
             let all: Vec<hemodock.docker.Thing> = []
             for id in ["base", "busy", "child"] { all.push(hemodock.docker.Thing { kind: .Image, id: id.clone(), name: id.clone(), made: "", frees: 10, size: 10, is_used: false, is_unnamed: false }) }
-            let _ = chores.try_send(hemodock.Chore.Clean(move all))
+            let _ = chores.try_send(hemodock.Chore.Clean { from: hemodock.docker.Source { place: path.clone(), id: "" }, things: move all })
             for want in ["1 of 3", "2 of 3", "3 of 3", "2 of 3", "3 of 3", "3 of 3", "2 gone, 20 freed, 1 refused: Docker says: in use (409)"] { assert next(box) == want }
             let _ = chores.try_send(hemodock.Chore.Look)
             assert next(box) == "disk with 0"

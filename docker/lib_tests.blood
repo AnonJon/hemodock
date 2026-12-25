@@ -174,7 +174,7 @@ test "every way Docker can let us down is told in words" {
 
 test "Docker is looked for where it usually is" {
     let home = "/Users/ada"
-    assert hemodock.docker.places("", home)? == ["/var/run/docker.sock", "/Users/ada/.orbstack/run/docker.sock", "/Users/ada/.docker/run/docker.sock", "/Users/ada/.colima/default/docker.sock"]
+    assert hemodock.docker.places("", home)? == ["/var/run/docker.sock", "/Users/ada/.orbstack/run/docker.sock", "/Users/ada/.docker/run/docker.sock", "/Users/ada/.colima/default/docker.sock", "/Users/ada/.config/colima/default/docker.sock"]
     assert hemodock.docker.places("", "")? == ["/var/run/docker.sock"]
     assert hemodock.docker.places("unix:///x/d.sock", home)? == ["/x/d.sock"]
     let why = try { let _ = hemodock.docker.places("tcp://far:2375", home)?; "" } catch { e => hemodock.docker.explain(e), }
@@ -278,9 +278,14 @@ priv fn removed(t: hemodock.docker.Thing, replies: Vec<Reply>) -> Vec<str> needs
     let listener = std.sys.Unix.listen(path, 8)?
     defer hang_up(move listener, path)
     scope {
-        let docker = fork { serve(listener, replies) ?? [] }
-        let told = try { hemodock.docker.remove([path.clone()], t, std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
+        // It always asks who's there first, except when it doesn't get that far.
+        let all_replies: Vec<Reply> = []
+        if replies.len() > 0 { all_replies.push(reply(200, "{\"ID\":\"ada\"}")) }
+        for r in replies { all_replies.push(Reply { parts: r.parts.clone() }) }
+        let docker = fork { serve(listener, all_replies) ?? [] }
+        let told = try { hemodock.docker.remove(hemodock.docker.Source { place: path.clone(), id: "ada" }, t, std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
         let all: Vec<str> = [a.replace(" HTTP/1.1", "") for a in std.tasks.Task.join_ok(move docker)]
+        if all.len() > 0 && all[0] == "GET /info" { all.drop_front(1) } else if all.len() > 0 { all.push("without asking who's there") }
         all.push(told)
         all
     }
@@ -318,5 +323,119 @@ test "a name that would change the request isn't asked for" {
         }
         let tricky = removed(thing(.Image, "a"), [reply(200, "{\"RepoTags\":[\"b:1\",\"c?force=1\"]}")])?
         assert tricky == ["GET /images/a/json", "Docker's answer about the image's names makes no sense."]
+    }
+}
+
+test "nothing is deleted when another Docker answers by now" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        for t in [thing(.Volume, "shop_data"), thing(.Image, "sha256:abc"), thing(.BuildCache, "")] {
+            scope {
+                let docker = fork { serve(listener, [reply(200, "{\"ID\":\"bob\"}")]) ?? [] }
+                let told = try { hemodock.docker.remove(hemodock.docker.Source { place: path.clone(), id: "ada" }, t, std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
+                assert told.starts_with("Another Docker answers by now")
+                assert std.tasks.Task.join_ok(move docker).len() == 1
+            }
+        }
+        // It doesn't look for one elsewhere either.
+        scope {
+            let gone = hemodock.docker.Source { place: "/tmp/hemodock-nothing-here.sock", id: "ada" }
+            let told = try { hemodock.docker.remove(gone, thing(.Volume, "shop_data"), std.tasks.scope_token())?; "done" } catch { e => hemodock.docker.explain(e), }
+            assert told.starts_with("Docker isn't running")
+        }
+    }
+}
+
+test "the disk says whose it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, "{\"ID\":\"ada\"}"), reply(200, "{}")]) ?? [] }
+            let from = try { hemodock.docker.disk(["/tmp/hemodock-nothing-here.sock", path.clone()], std.tasks.scope_token())?.from } catch { e => hemodock.docker.Source { place: hemodock.docker.explain(e), id: "" }, }
+            assert from == hemodock.docker.Source { place: path.clone(), id: "ada" }
+            assert std.tasks.Task.join_ok(move docker).len() == 2
+        }
+    }
+}
+
+/// What `disk` says when it goes wrong.
+priv fn disk_trouble(places: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope { try { "from ${hemodock.docker.disk(places, std.tasks.scope_token())?.from.id}" } catch { e => hemodock.docker.explain(e), } }
+}
+
+test "a Docker that answers with an error isn't passed over for another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(500, "{\"message\":\"not now\"}")]) ?? [] }
+            assert disk_trouble([path.clone(), "/tmp/hemodock-nothing-here.sock"]) == "Docker says: not now (500)"
+            assert std.tasks.Task.join_ok(move docker).len() == 1
+        }
+    }
+}
+
+/// Answers who it is, but only after another Docker has started at `other`. Then it answers about the disk.
+priv fn overtaken(listener: std.os.Fd, other: str) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let late = std.sys.Unix.listen(other, 8)?
+    defer { std.sys.Net.close(move late) ?? () }
+    let _ = serve(listener, [reply(200, "{\"ID\":\"ada\"}"), reply(200, "{}")])?
+}
+
+test "the disk is read from the Docker that said who it is, also when a better placed one starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let other = "${path}.late"
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        defer { std.sys.Fs.remove(other) ?? () }
+        // `other` never answers, so with it this wouldn't end.
+        scope {
+            let docker = fork { overtaken(listener, other) ?? () }
+            assert disk_trouble([other.clone(), path.clone()]) == "from ada"
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "a Docker that isn't for this user is named, unless another one answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Only the administrator can look into this folder.
+        let closed = "/private/var/audit/docker.sock"
+        assert disk_trouble([closed.clone(), "/tmp/hemodock-nothing-here.sock"]) == "You aren't allowed to use Docker at /private/var/audit/docker.sock."
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork { serve(listener, [reply(200, "{\"ID\":\"ada\"}"), reply(200, "{}")]) ?? [] }
+            assert disk_trouble([closed.clone(), path.clone()]) == "from ada"
+            assert std.tasks.Task.join_ok(move docker).len() == 2
+        }
+    }
+}
+
+test "the engine says how it is, and is asked to stop only by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = new_path()
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer hang_up(move listener, path)
+        scope {
+            let docker = fork {
+                let on = "{\"version\":\"1 a\",\"state\":\"on\",\"running\":2}"
+                serve(listener, [reply(200, on), reply(404, "{\"message\":\"page not found\"}"), reply(200, on), reply(404, "{\"message\":\"page not found\"}")])?
+            }
+            let stop = std.tasks.scope_token()
+            assert (try hemodock.docker.engine(path, stop)) is .Ok(e) && e == hemodock.docker.Engine { version: "1 a", state: "on", running: 2 }
+            // Another Docker doesn't know these.
+            assert (try hemodock.docker.engine(path, stop)) is .Err(.Said { status: 404, .. })
+            assert (try hemodock.docker.stop_engine(path, stop)) is .Ok(_)
+            assert (try hemodock.docker.stop_engine(path, stop)) is .Err(.Said { status: 404, .. })
+            assert std.tasks.Task.join(move docker)? == ["GET /hemodock HTTP/1.1", "GET /hemodock HTTP/1.1", "POST /hemodock/stop HTTP/1.1", "POST /hemodock/stop HTTP/1.1"]
+        }
     }
 }

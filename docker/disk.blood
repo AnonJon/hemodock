@@ -30,6 +30,8 @@ pub struct Disk {
     pub images: u64 = 0
     pub volumes: u64 = 0
     pub cache: u64 = 0
+    /// Whose disk it is.
+    pub from: Source = Source {}
 }
 
 @derive(std.Json)
@@ -100,7 +102,10 @@ struct RawDisk {
 /// What takes up room on the disk. Docker has to add it all up, which can take a while.
 pub fn disk(places: Vec<str>, stop: std.tasks.CancelToken) -> Disk
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
-    read_disk(patiently(places, "/system/df?verbose=1", "the disk", stop)?)?
+    let from = source(places, stop)?
+    let all = read_disk(patiently([from.place.clone()], "/system/df?verbose=1", "the disk", stop)?)?
+    all.from = move from
+    all
 }
 
 /// Reads Docker's answer to `GET /system/df`: images, volumes, then the build cache, with what frees the most first and what's

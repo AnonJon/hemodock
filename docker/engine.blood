@@ -1,0 +1,19 @@
+/// Hemodock's own engine answers to Docker's questions like any other Docker, and to this one more.
+namespace hemodock.docker
+
+/// What the engine says about itself.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Engine {
+    pub version: str
+    /// `off`, `starting`, `on` or `stopping`. It switches itself off when nothing runs, and on again when someone needs it.
+    pub state: str
+    /// How many containers run.
+    pub running: u64
+}
+
+/// Asks the engine at `place` how it is. That never wakes it.
+pub fn engine(place: str, stop: std.tasks.CancelToken) -> Engine
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let said = whole([place.clone()], "/hemodock", "the engine", stop)?
+    try { std.json.decode<Engine>(said)? } catch { _ => fail Trouble.Unreadable { what: "the engine" }, }
+}

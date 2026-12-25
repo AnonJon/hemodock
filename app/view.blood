@@ -132,7 +132,9 @@ priv fn window(m: Model, mut v: ui.View<Msg>) {
     v.row("window", ui.Box { style: v.style(ui.Style { bg: ink(BACK) }), w: .Fill, h: .Fill }) { mut v =>
         side(m, mut v)
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if m.is_on_disk {
+            if m.shows_engine() {
+                engine_page(m, mut v)
+            } else if m.is_on_disk {
                 disk_page(m, mut v)
             } else if m.container() is .Some(c) {
                 head(m, c, mut v)
@@ -150,6 +152,7 @@ priv fn window(m: Model, mut v: ui.View<Msg>) {
 /// What to say when there's no log to show.
 pub fn nothing(m: Model) -> (str, str) {
     if !m.has_looked { return ("Looking for Docker…", "") }
+    if m.trouble != "" && m.power.choice is .Ours { return ("Hemodock's engine", power_text(m.power)) }
     if m.trouble != "" { return ("No Docker", m.trouble.clone()) }
     if m.containers.len() == 0 { return ("No containers", "They show up here as soon as there are some.") }
     if m.picked != "" { return ("This container is gone", "Pick another one on the left.") }
@@ -173,6 +176,15 @@ priv fn side(m: Model, mut v: ui.View<Msg>) {
         v.text("brand", "Hemodock", brand)
         let up = m.containers.count { c => hemodock.docker.is_up(c.state) }
         v.text("count", if m.trouble != "" { "Can't reach Docker" } else { "${up} running, ${m.containers.len() - up} stopped" }, quiet)
+        if !(m.power.room is .NoEngine) {
+            let color = if m.shows_engine() { PICKED } else { 0x261c20 }
+            v.row("engine", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: ink(color), hover_bg: ink(if m.shows_engine() { PICKED } else { EDGE }) }), w: .Fill, align: .Center }) { mut v =>
+                v.on_click(Msg.ShowEngine)
+                v.text("name", "Engine", v.style(words(TEXT, 13.0, ui.FACE_MEDIUM)))
+                v.spacer("push", .Fill, .Fixed(0.0))
+                v.text("which", which(m.power), quiet)
+            }
+        }
         let color = if m.is_on_disk { PICKED } else { 0x261c20 }
         v.row("disk", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: ink(color), hover_bg: ink(if m.is_on_disk { PICKED } else { EDGE }) }), w: .Fill, align: .Center }) { mut v =>
             v.on_click(Msg.ShowDisk)
@@ -197,7 +209,7 @@ priv fn side(m: Model, mut v: ui.View<Msg>) {
 }
 
 priv fn entry(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
-    let is_picked = c.id == m.picked && !m.is_on_disk
+    let is_picked = c.id == m.picked && !m.is_on_disk && !m.shows_engine()
     let (color, meaning) = health(c)
     let doing = m.doing_to(c.id)
     let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: if is_picked { ink(PICKED) } else { ink(PANEL) }, hover_bg: if is_picked { ink(PICKED) } else { ink(0x261c20) } })
