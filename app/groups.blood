@@ -1,0 +1,126 @@
+/// How the containers are grouped in the list. Nothing here talks to Docker or draws.
+namespace hemodock
+
+/// The containers of one Compose project, or one container without a project.
+@derive(std.Eq, std.Show)
+pub struct Group {
+    /// The project, or empty.
+    project: str
+    /// At least one of them is up.
+    is_up: bool
+    /// Their places in the list that Docker gave, by name.
+    members: Vec<u64>
+}
+
+/// Whether a project's containers show, when someone folded it or opened it.
+@derive(std.Eq, std.Show)
+pub struct Fold {
+    project: str
+    is_open: bool
+}
+
+priv fn place(g: Group, all: Vec<hemodock.docker.Container>) -> str { "${if g.is_up { "0" } else { "1" }}\n${if g.project == "" { "\u{7f}" } else { g.project }}\n${all[g.members[0]].name}" }
+
+/// The groups in the order of the list: what's up first, and in both parts the projects before the rest. A project stays together, also
+/// when some of it is stopped.
+pub fn groups(all: Vec<hemodock.docker.Container>) -> Vec<Group> {
+    let by_name: Vec<u64> = [i for i in 0..all.len()]
+    by_name.sort_by { a, b => all[a].name.cmp(all[b].name) }
+    let out: Vec<Group> = []
+    for i in by_name {
+        let project = all[i].project
+        let is_up = hemodock.docker.is_up(all[i].state)
+        let at = if project == "" { Option<u64>.None } else { out.find_index { g => g.project == project } }
+        if at is .Some(k) {
+            out[k].members.push(i)
+            if is_up { out[k].is_up = true }
+        } else {
+            out.push(Group { project: project.clone(), is_up, members: [i] })
+        }
+    }
+    out.sort_by { a, b => place(a, all).cmp(place(b, all)) }
+    out
+}
+
+/// What `name` is called inside its project: `web` for `shop-web-1`, unless there's also a `shop-web-2`.
+pub fn short_name(name: str, project: str, others: Vec<str>) -> str {
+    let start = "${project}-"
+    if project == "" || !name.starts_with(start) || name.len() == start.len() { return name.clone() }
+    let rest = name[start.len()..name.len()].clone()
+    if !rest.ends_with("-1") || rest.len() == 2 { return rest }
+    let base = rest[0..rest.len() - 2].clone()
+    if others.count({ o => o != name && is_numbered(o, "${start}${base}-") }) > 0 { rest } else { base }
+}
+
+/// Whether `name` is `start` with a number after it.
+priv fn is_numbered(name: str, start: str) -> bool {
+    if !name.starts_with(start) || name.len() == start.len() { return false }
+    for i in start.len()..name.len() { if name.byte(i) < 48 || name.byte(i) > 57 { return false } }
+    true
+}
+
+/// `4 running`, `3 of 4 running`, or `2 stopped`.
+pub fn group_text(up: u64, all: u64) -> str { if up == 0 { "${all} stopped" } else if up == all { "${up} running" } else { "${up} of ${all} running" } }
+
+pub fn Model.project(m: Model, name: str) -> Option<Group> { if name == "" { .None } else { groups(m.containers).find { g => g.project == name } } }
+
+/// Whether the containers of `g` show. Those of a project that's stopped are folded away until someone opens it.
+pub fn Model.is_open(m: Model, g: Group) -> bool {
+    if g.project == "" { return true }
+    if m.folds.find({ f => f.project == g.project }) is .Some(f) { f.is_open } else { g.is_up }
+}
+
+/// Opens a project, or folds it away.
+pub fn Model.fold(mut m: Model, project: str) {
+    let .Some(g) = m.project(project) else { return }
+    m.keep_fold(project, !m.is_open(g))
+}
+
+/// Remembers whether a project is open, whatever its containers do.
+pub fn Model.keep_fold(mut m: Model, project: str, is_open: bool) {
+    m.folds.retain { f => f.project != project }
+    m.folds.push(Fold { project: project.clone(), is_open })
+}
+
+/// The one thing that the button of a whole group does, and the containers that it does it to: it stops what runs, and starts a group that's
+/// stopped.
+pub fn Model.group_action(m: Model, g: Group) -> Option<(hemodock.docker.Action, Vec<str>)> {
+    let does = if g.is_up { hemodock.docker.Action.Stop } else { hemodock.docker.Action.Start }
+    let ids = m.can(g, does)
+    if ids.len() == 0 { .None } else { .Some((does, ids)) }
+}
+
+/// The containers of `g` that `action` can be done to now.
+pub fn Model.can(m: Model, g: Group, action: hemodock.docker.Action) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in g.members { if m.actions(m.containers[i].id).contains(action) { ids.push(m.containers[i].id.clone()) } }
+    ids
+}
+
+/// Whether all of `g` can be deleted now.
+pub fn Model.can_delete(m: Model, g: Group) -> bool { m.can(g, .Delete).len() == g.members.len() }
+
+/// The container that's `by` places further in the list, without those that are folded away.
+pub fn Model.beside(m: Model, by: i64) -> Option<str> {
+    let ids: Vec<str> = []
+    // How many come before the picked one, which may be folded away itself.
+    let before: u64 = 0
+    let is_shown = false
+    let is_past = false
+    for g in groups(m.containers) {
+        let is_open = m.is_open(g)
+        for i in g.members {
+            let id = m.containers[i].id
+            if id == m.picked {
+                is_past = true
+                is_shown = is_open
+                before = ids.len()
+            }
+            if is_open { ids.push(id.clone()) }
+        }
+    }
+    if ids.len() == 0 { return .None }
+    // Between two others, one step down is the one that comes after it.
+    let at = before.to_i64() + if is_past && !is_shown && by > 0 { by - 1 } else { by }
+    .Some(ids[std.num.max(0i64, std.num.min(at, ids.len().to_i64() - 1)).to_u64()].clone())
+}

@@ -12,6 +12,9 @@ priv const GREEN: u32 = 0x4cc38a
 priv const AMBER: u32 = 0xf0a840
 priv const GREY: u32 = 0x6b5d62
 
+/// The room for the Mac's own buttons at the top left, which are drawn over the window.
+priv const TITLE_BAR: f32 = 38.0
+
 /// How wide a letter of the log is, in points.
 priv const LETTER: f32 = 7.23
 
@@ -93,6 +96,8 @@ pub fn commas(n: u64) -> str {
 pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let command = ui.Mods { cmd: true }
     v.key(ui.KeyIn.Char { ch: 102 }, command, Msg.FindKey)
+    // What other Mac apps use for this: control, command and S.
+    v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods { cmd: true, ctrl: true }, Msg.ToggleMenu)
     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapeKey)
     v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Step { by: -1 })
     v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Step { by: 1 })
@@ -108,19 +113,22 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
 
 /// Asks before deleting a container.
 priv fn question(m: Model, mut v: ui.View<Msg>) {
-    let .Some(c) = m.containers.find { c => c.id == m.asks_about } else { return }
-    ui.kit.dialog(mut v, "question", true, "Delete ${cut(c.name, 30)}?", .Dark, Msg.Keep, |mut v| { answers(c.id, mut v) })
+    if m.asks_about.len() == 0 { return }
+    let .Some(c) = m.containers.find { c => c.id == m.asks_about[0] } else { return }
+    let what = if m.asks_about.len() == 1 { cut(c.name, 30) } else { "${cut(c.project, 30)}, with its ${m.asks_about.len()} containers" }
+    ui.kit.dialog(mut v, "question", true, "Delete ${what}?", .Dark, Msg.Keep, |mut v| { answers(m.asks_about, mut v) })
 }
 
-priv fn answers(id: str, mut v: ui.View<Msg>) {
+priv fn answers(ids: Vec<str>, mut v: ui.View<Msg>) {
     let text = v.style(words(TEXT, 13.0, ui.FACE_REGULAR))
     let keep = v.style(button(TEXT))
     let delete = v.style(ui.Style { bg: ink(RED), hover_bg: ink(0xf0506a), border: ink(RED), ..button(0xffffff) })
-    v.text_box("text", "The container goes for good, with its log and every file that was written inside it. Its image and its volumes stay.", .Fill, .Hug, text)
+    let is_one = ids.len() == 1
+    v.text_box("text", if is_one { "The container goes for good, with its log and every file that was written inside it. Its image and its volumes stay." } else { "They go for good, with their logs and every file that was written inside them. Their images and volumes stay." }, .Fill, .Hug, text)
     v.row("answers", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
         v.spacer("push", .Fill, .Fixed(0.0))
-        v.button_styled("keep", "Keep it", keep, Msg.Keep)
-        v.button_styled("delete", "Delete", delete, Msg.Delete { id: id.clone() })
+        v.button_styled("keep", if is_one { "Keep it" } else { "Keep them" }, keep, Msg.Keep)
+        v.button_styled("delete", "Delete", delete, Msg.Delete { ids: ids.clone() })
     }
 }
 
@@ -130,17 +138,26 @@ priv fn button(rgb: u32) -> ui.Style {
 
 priv fn window(m: Model, mut v: ui.View<Msg>) {
     v.row("window", ui.Box { style: v.style(ui.Style { bg: ink(BACK) }), w: .Fill, h: .Fill }) { mut v =>
-        side(m, mut v)
+        menu(m, mut v)
+        if m.shows_list() { list(m, mut v) }
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if m.shows_engine() {
                 engine_page(m, mut v)
             } else if m.is_on_disk {
                 disk_page(m, mut v)
+            } else if m.is_empty() {
+                first_page(m, mut v)
             } else if m.container() is .Some(c) {
                 head(m, c, mut v)
-                body(m, mut v)
-                if m.open is .Some(line) { detail(line, mut v) }
-                foot(m, mut v)
+                match m.tab {
+                    .Info => info(m, c, mut v),
+                    .Stats => stats(m, c, mut v),
+                    .Logs => {
+                        body(m, mut v)
+                        if m.open is .Some(line) { detail(line, mut v) }
+                        foot(m, mut v)
+                    },
+                }
             } else {
                 let (title, hint) = nothing(m)
                 message(title, hint, mut v)
@@ -154,8 +171,7 @@ pub fn nothing(m: Model) -> (str, str) {
     if !m.has_looked { return ("Looking for Docker…", "") }
     if m.trouble != "" && m.power.choice is .Ours { return ("Hemodock's engine", power_text(m.power)) }
     if m.trouble != "" { return ("No Docker", m.trouble.clone()) }
-    if m.containers.len() == 0 { return ("No containers", "They show up here as soon as there are some.") }
-    if m.picked != "" { return ("This container is gone", "Pick another one on the left.") }
+    if m.picked != "" { return ("This container is gone", "Pick another one in the list.") }
     ("", "")
 }
 
@@ -165,71 +181,6 @@ priv fn message(title: str, hint: str, mut v: ui.View<Msg>) {
     v.col("nothing", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         v.text("title", title, big)
         v.text("hint", hint, small)
-    }
-}
-
-priv fn side(m: Model, mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets.all(12.0) })
-    let brand = v.style(words(RED, 17.0, ui.FACE_BOLD))
-    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
-    v.col("side", ui.Box { style: panel, w: .Fixed(SIDE), h: .Fill, gap: 10.0 }) { mut v =>
-        v.text("brand", "Hemodock", brand)
-        let up = m.containers.count { c => hemodock.docker.is_up(c.state) }
-        v.text("count", if m.trouble != "" { "Can't reach Docker" } else { "${up} running, ${m.containers.len() - up} stopped" }, quiet)
-        if !(m.power.room is .NoEngine) {
-            let color = if m.shows_engine() { PICKED } else { 0x261c20 }
-            v.row("engine", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: ink(color), hover_bg: ink(if m.shows_engine() { PICKED } else { EDGE }) }), w: .Fill, align: .Center }) { mut v =>
-                v.on_click(Msg.ShowEngine)
-                v.text("name", "Engine", v.style(words(TEXT, 13.0, ui.FACE_MEDIUM)))
-                v.spacer("push", .Fill, .Fixed(0.0))
-                v.text("which", which(m.power), quiet)
-            }
-        }
-        let color = if m.is_on_disk { PICKED } else { 0x261c20 }
-        v.row("disk", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: ink(color), hover_bg: ink(if m.is_on_disk { PICKED } else { EDGE }) }), w: .Fill, align: .Center }) { mut v =>
-            v.on_click(Msg.ShowDisk)
-            v.text("name", "Disk", v.style(words(TEXT, 13.0, ui.FACE_MEDIUM)))
-            v.spacer("push", .Fill, .Fixed(0.0))
-            if m.page.has_looked { v.text("size", size_text(m.page.disk.images + m.page.disk.volumes + m.page.disk.cache), quiet) }
-        }
-        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-            let project = ""
-            for i in 0..m.containers.len() {
-                let c = m.containers[i]
-                let title = if !hemodock.docker.is_up(c.state) { "Stopped" } else if c.project == "" { "Others" } else { c.project.clone() }
-                if title != project {
-                    let gap = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 10.0, right: 0.0, bottom: 4.0, specified: true }, color: ink(QUIET), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
-                    v.text("p${i}", title, gap)
-                    project = title
-                }
-                entry(m, c, mut v)
-            }
-        }
-    }
-}
-
-priv fn entry(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
-    let is_picked = c.id == m.picked && !m.is_on_disk && !m.shows_engine()
-    let (color, meaning) = health(c)
-    let doing = m.doing_to(c.id)
-    let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), bg: if is_picked { ink(PICKED) } else { ink(PANEL) }, hover_bg: if is_picked { ink(PICKED) } else { ink(0x261c20) } })
-    let dot = v.style(ui.Style { bg: ink(color), radius: 4.0 })
-    let name = v.style(words(if hemodock.docker.is_up(c.state) { TEXT } else { QUIET }, 13.0, ui.FACE_MEDIUM))
-    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
-    v.row(c.id, ui.Box { style: row, w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-        v.on_click(Msg.Pick { id: c.id.clone() })
-        v.describe(0, "${c.name}, ${meaning}")
-        v.rect("dot", ui.Box { style: dot, w: .Fixed(8.0), h: .Fixed(8.0) })
-        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-            v.text("name", cut(c.name, 26), name)
-            v.text("image", if doing is .Some(a) { words_for(a).1 } else { cut(c.image, 30) }, quiet)
-        }
-        if m.use_of(c) is .Some(u) {
-            v.col("use", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
-                v.text("cpu", cpu_text(u.cpu), quiet)
-                v.text("memory", memory_text(u.memory), quiet)
-            }
-        }
     }
 }
 
@@ -255,21 +206,39 @@ priv fn head(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
         }
         v.row("facts", ui.Box { w: .Fill, h: .Fixed(16.0), gap: 12.0, align: .Center }) { mut v =>
             v.text("state", meaning, state)
-            if m.refusal != "" {
-                v.text("refusal", cut(m.refusal, 110), refusal)
+            if m.refusal_of(c.id) != "" {
+                v.text("refusal", cut(m.refusal_of(c.id), 110), refusal)
             } else {
-                v.text("status", cut(facts(m, c), 110), quiet)
+                v.text("status", cut(facts(c), 110), quiet)
             }
         }
-        v.field("find", "Search this log (⌘F)", m.log.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }) { move query => Msg.Search { query: move query } }
+        v.row("tools", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+            tabs(m.tab, mut v)
+            if m.tab is .Logs { v.field("find", "Search this log (⌘F)", m.log.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }) { move query => Msg.Search { query: move query } } }
+        }
+    }
+}
+
+priv fn tabs(open: Tab, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { bg: ink(PANEL), border: ink(EDGE), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(3.0) })
+    v.row("tabs", ui.Box { style: frame, w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center }) { mut v =>
+        for (tab, name) in [(Tab.Info, "Info"), (Tab.Stats, "Stats"), (Tab.Logs, "Logs")] {
+            let is_open = tab == open
+            let one = v.style(ui.Style { bg: ink(if is_open { 0x45333a } else { PANEL }), hover_bg: ink(if is_open { 0x45333a } else { 0x261c20 }), radius: 5.5 })
+            v.row(name, ui.Box { style: one, w: .Fixed(58.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.ShowTab { tab })
+                v.describe(if is_open { ui.SELECTED } else { 0 }, name)
+                v.text("name", name, v.style(words(if is_open { TEXT } else { QUIET }, 12.0, ui.FACE_MEDIUM)))
+                v.decorative()
+            }
+        }
     }
 }
 
 /// What's worth knowing about a container, in one line.
-pub fn facts(m: Model, c: hemodock.docker.Container) -> str {
+pub fn facts(c: hemodock.docker.Container) -> str {
     let all = c.status.clone()
-    for p in c.ports { all.push("   localhost:${p.outside}") }
-    if m.use_of(c) is .Some(u) { all.push("   CPU ${cpu_text(u.cpu)}   Memory ${memory_text(u.memory)}") }
+    for p in c.ports { all.push("   ${place_of(p)}") }
     all
 }
 
@@ -282,7 +251,7 @@ priv fn body(m: Model, mut v: ui.View<Msg>) {
     // A text has no background of its own.
     let mark_box = v.style(ui.Style { bg: ink(AMBER), radius: 2.0 })
     let line_style = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }, hover_bg: ink(PANEL) })
-    let letters = (std.num.max(80.0, m.width - SIDE - 44.0) / LETTER).to_u64()
+    let letters = (std.num.max(80.0, m.main_width() - 44.0) / LETTER).to_u64()
     v.stack("body", ui.Box { style: area, w: .Fill, h: .Fixed(m.log.height) }) { mut v =>
         let rows = m.log.rows()
         let up = ui.Insets { left: 0.0, top: rows.above, right: 0.0, bottom: 0.0, specified: true }
@@ -292,12 +261,19 @@ priv fn body(m: Model, mut v: ui.View<Msg>) {
                 let line = m.log.lines[at]
                 v.row_ix(row - rows.first, ui.Box { style: line_style, w: .Fill, h: .Fixed(ROW), align: .Center }) { mut v =>
                     v.on_click(Msg.Open { line: at })
-                    let ink = if line.is_error { error } else { normal }
-                    let (before, match_, after) = around(cut(line.text, letters), m.log.query)
+                    let ink = if is_bad(line.text) { error } else { normal }
+                    let shown = cut(line.text, letters)
+                    let (before, match_, after) = around(shown, m.log.query)
+                    v.describe(0, shown)
                     v.text("a", before, ink)
+                    v.decorative()
                     if match_ != "" {
-                        v.row("b", ui.Box { style: mark_box, w: .Hug }) { mut v => v.text("match", match_, mark) }
+                        v.row("b", ui.Box { style: mark_box, w: .Hug }) { mut v =>
+                            v.decorative()
+                            v.text("match", match_, mark)
+                        }
                         v.text("c", after, ink)
+                        v.decorative()
                     }
                 }
             }

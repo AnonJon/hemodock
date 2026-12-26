@@ -3,43 +3,55 @@ namespace hemodock
 
 /// Which Docker is shown and how it is, in a word or two.
 pub fn which(p: Power) -> str {
-    if !(p.choice is .Ours) { return "yours" }
-    if p.doing is .Some(.Start) | .Some(.Stop) | .Some(.Restart) { return "Hemodock's, busy" }
-    let .Some(now) = p.now else { return "Hemodock's, off" }
-    "Hemodock's, ${match now.state { "on" => "on", "off" => "asleep", _ => "busy" }}"
+    if !(p.choice is .Ours) { return "another Docker" }
+    match p.doing {
+        .Some(.Start) => return "starting",
+        .Some(.Stop) => return "stopping",
+        .Some(.Restart) => return "restarting",
+        _ => (),
+    }
+    let .Some(now) = p.now else { return "off" }
+    match now.state { "on" => "on", "off" => "asleep", "stopping" => "stopping", _ => "starting" }
 }
 
 /// What the button to switch it off or on again says, which also says what comes of it.
 pub fn stop_text(p: Power, verb: str) -> str {
     let n = if p.now is .Some(now) { now.running } else { 0 }
-    if n == 0 { "${verb} it" } else { "${verb} it, with its ${running(n)}" }
+    if n == 0 { "${verb} engine" } else { "${verb} engine and ${running(n)}" }
 }
 
 priv fn engine_page(m: Model, mut v: ui.View<Msg>) {
     let p = m.power
-    let area = v.style(ui.Style { pad: ui.Insets.all(24.0) })
-    let title = v.style(words(TEXT, 18.0, ui.FACE_SEMIBOLD))
+    let area = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true } })
+    let title = v.style(words(TEXT, 16.0, ui.FACE_SEMIBOLD))
     let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
     v.col("engine", ui.Box { style: area, w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        v.text("title", if p.is_chosen || p.room is .Fixed || m.trouble == "" { "Engine" } else { "Which Docker do you want to use?" }, title)
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v => v.text("name", if m.has_to_choose() { "Which Docker do you want to use?" } else { "Engine" }, title) }
+        if m.has_to_choose() { v.text_box("asks", "No Docker answers on this Mac right now. You can change this at any time.", .Fill, .Hug, quiet) }
         if p.room is .Fixed {
-            v.text("fixed", "DOCKER_HOST says which Docker to use, so there's nothing to choose here.", quiet)
+            v.text_box("fixed", "DOCKER_HOST says which Docker to use, so there's nothing to choose here.", .Fill, .Hug, quiet)
         } else {
-            option(.Ours, "Hemodock's engine", "Comes with this app. Its containers, images and volumes are its own, apart from those of any other Docker.", p, mut v)
-            option(.Yours, "The Docker you have", "OrbStack, Docker Desktop or Colima. Hemodock never starts it, stops it or changes its settings.", p, mut v)
+            option(.Ours, "Hemodock's engine", "Comes with this app. Its containers, images and volumes are its own, apart from those of any other Docker.", m, mut v)
+            option(.Yours, "Another Docker", "OrbStack, Docker Desktop or Colima. Hemodock never starts it, stops it or changes its settings.", m, mut v)
         }
         if p.choice is .Ours { ours(p, mut v) }
     }
 }
 
-priv fn option(choice: Choice, name: str, what: str, p: Power, mut v: ui.View<Msg>) {
-    let is_it = p.choice == choice && (p.is_chosen || choice is .Yours && p.now is .None && p.trouble == "")
-    let card = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(14.0), bg: ink(if is_it { PICKED } else { PANEL }), hover_bg: ink(if is_it { PICKED } else { EDGE }), border: ink(if is_it { RED } else { EDGE }), border_w: 1.0 })
+priv fn option(choice: Choice, name: str, what: str, m: Model, mut v: ui.View<Msg>) {
+    let is_it = m.power.choice == choice && !m.has_to_choose()
+    let is_advice = choice is .Ours && m.has_to_choose()
+    let card = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(14.0), bg: ink(if is_it { PICKED } else { PANEL }), hover_bg: ink(if is_it { PICKED } else { EDGE }), border: ink(if is_it || is_advice { RED } else { EDGE }), border_w: 1.0 })
     v.col(if choice is .Ours { "ours" } else { "yours" }, ui.Box { style: card, w: .Fill, gap: 4.0 }) { mut v =>
         v.on_click(Msg.Choose { choice })
-        v.describe(0, "${name}, ${if is_it { "chosen" } else { "not chosen" }}")
-        v.text("name", name, v.style(words(TEXT, 14.0, ui.FACE_MEDIUM)))
+        v.describe(if is_it { ui.SELECTED } else { 0 }, "${name}, ${if is_it { "chosen" } else if is_advice { "not chosen, recommended" } else { "not chosen" }}. ${what}")
+        v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.text("name", name, v.style(words(TEXT, 14.0, ui.FACE_MEDIUM)))
+            if is_advice { v.text("advice", "Recommended", v.style(words(RED, 12.0, ui.FACE_MEDIUM))) }
+        }
         v.text_box("what", what, .Fill, .Hug, v.style(words(QUIET, 12.0, ui.FACE_REGULAR)))
+        v.decorative()
     }
 }
 
@@ -53,25 +65,22 @@ priv fn ours(p: Power, mut v: ui.View<Msg>) {
     v.row("state", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
         v.text("now", cut(power_text(p), 110), text)
         v.spacer("push", .Fill, .Fixed(0.0))
-        if is_free && p.now is .None { v.button_styled("start", "Start it", plain, Msg.Run { errand: .Start }) }
+        if is_free && p.now is .None { v.button_styled("start", "Start engine", plain, Msg.Run { errand: .Start }) }
         if is_free && p.now is .Some(_) { v.button_styled("stop", stop_text(p, "Stop"), plain, Msg.Run { errand: .Stop }) }
     }
     if p.trouble != "" && p.now is .Some(_) { v.text_box("trouble", p.trouble, .Fill, .Hug, bad) }
     if p.is_old && is_free {
         v.row("old", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.text("why", "Hemodock was updated, and the engine still runs the version before.", quiet)
-            v.spacer("push", .Fill, .Fixed(0.0))
+            v.text_box("why", "Hemodock was updated, and the engine still runs the version before.", .Fill, .Hug, quiet)
             v.button_styled("restart", stop_text(p, "Restart"), plain, Msg.Run { errand: .Restart })
         }
     }
-    v.row("stays", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-        v.text("what", if p.stays_on { "When Hemodock closes, containers go on running." } else { "When Hemodock closes, its engine stops, and all containers with it." }, quiet)
-        v.spacer("push", .Fill, .Fixed(0.0))
-        v.button_styled("change", if p.stays_on { "Stop them instead" } else { "Let them run instead" }, plain, Msg.ToggleStaysOn)
+    v.row("stays", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("what", if p.stays_on { "When Hemodock closes, containers go on running." } else { "When Hemodock closes, its engine stops, and all containers with it." }, .Fill, .Hug, quiet)
+        v.button_styled("change", if p.stays_on { "Stop them on close" } else { "Keep them running" }, plain, Msg.ToggleStaysOn)
     }
-    v.row("context", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-        v.text("what", if p.context != "" { cut(p.context, 110) } else { "The docker command goes on using the Docker that it uses now." }, quiet)
-        v.spacer("push", .Fill, .Fixed(0.0))
-        if p.context == "" && is_free { v.button_styled("make", "Add the context “hemodock” to it", plain, Msg.Run { errand: .MakeContext }) }
+    v.row("context", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("what", if p.has_context { "The docker command knows this engine: docker --context hemodock ps" } else if p.context != "" { cut(p.context, 110) } else { "The docker command doesn't know this engine yet. It goes on using the Docker that it uses now." }, .Fill, .Hug, quiet)
+        if !p.has_context && p.context == "" && is_free { v.button_styled("make", "Connect", plain, Msg.Run { errand: .MakeContext }) }
     }
 }

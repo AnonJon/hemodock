@@ -1,0 +1,59 @@
+/// Draws what someone sees who has no containers yet: the steps to a first one.
+namespace hemodock
+
+/// A line in monospace that's meant to be typed somewhere else.
+priv fn code(key: str, text: str, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { style: v.style(ui.Style { bg: ink(BACK), border: ink(EDGE), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true } }), w: .Fill }) { mut v => v.text_box("text", text, .Fill, .Hug, v.style(words(TEXT, 12.0, ui.FACE_MONO))) }
+}
+
+/// The steps that are left, in order.
+pub fn steps(p: Power) -> Vec<Errand> {
+    let is_ours = p.choice is .Ours
+    let all: Vec<Errand> = []
+    if !p.has_command { all.push(.Copy { what: .Install }) }
+    if is_ours && !p.has_context { all.push(.MakeContext) }
+    all.push(.Copy { what: if is_ours { .RunOurs } else { .RunYours } })
+    all
+}
+
+/// What a step is about, and what its button says.
+priv fn step_words(e: Errand, p: Power) -> (str, str) {
+    match e {
+        .Copy { what } => (match what {
+            .Install => "Install the docker command. With Homebrew, paste this in a terminal:",
+            _ => "Start a small web server. Paste this in a terminal:",
+        }, if p.copied == .Some(what) { "Copied" } else { "Copy" }),
+        _ => (if p.context != "" { p.context.clone() } else { "Let the docker command find Hemodock's engine. It goes on using the Docker that it uses now." }, "Connect"),
+    }
+}
+
+priv fn first_page(m: Model, mut v: ui.View<Msg>) {
+    let p = m.power
+    let title = v.style(words(TEXT, 18.0, ui.FACE_SEMIBOLD))
+    let text = v.style(words(TEXT, 13.0, ui.FACE_REGULAR))
+    let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
+    let bad = v.style(words(RED, 12.0, ui.FACE_REGULAR))
+    let number = v.style(ui.Style { color: ink(RED), font: ui.Font.sized(13.0, ui.FACE_BOLD) })
+    let plain = v.style(button(TEXT))
+    v.col("first", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("steps", ui.Box { w: .Fixed(std.num.max(120.0, std.num.min(560.0, m.main_width() - 48.0))), gap: 16.0 }) { mut v =>
+            v.text("title", "No containers yet", title)
+            let all = steps(p)
+            for i in 0..all.len() {
+                let (what, does) = step_words(all[i], p)
+                v.row_ix(i, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.text("number", "${i + 1}", number)
+                    v.col("step", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text_box("what", what, .Fill, .Hug, text)
+                        v.row("line", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            if all[i] is .Copy { what: c } { code("code", command_text(c), mut v) }
+                            v.button_styled("do", does, plain, Msg.Run { errand: all[i] })
+                        }
+                    }
+                }
+            }
+            v.text_box("then", "It shows up here by itself, and answers at localhost:8080.", .Fill, .Hug, quiet)
+            if p.trouble != "" { v.text_box("trouble", p.trouble, .Fill, .Hug, bad) }
+        }
+    }
+}

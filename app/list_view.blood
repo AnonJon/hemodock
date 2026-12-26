@@ -1,0 +1,127 @@
+/// Draws the list of containers, with those of a project folded together.
+namespace hemodock
+
+priv const LIST_BACK: u32 = 0x161114
+priv const LIST_HOVER: u32 = 0x221a1d
+
+priv const TILES: [u32; 6] = [0x3b6fc4, 0x2f8a63, 0xa85a2c, 0x7a52b8, 0xad3550, 0x2b8390]
+
+/// The colour of a container's tile. It goes by the image's name, so that the same program has the same colour everywhere.
+pub fn tile(image: str) -> u32 {
+    let name = image[0..image.rfind(":") ?? image.len()]
+    let sum: u64 = 0
+    for i in 0..name.len() { sum = (sum * 31 + name.byte(i).to_u64()) % 1_000_003 }
+    TILES[sum % 6]
+}
+
+/// A text that takes up one line, and is cut off where the room ends. In a row of a fixed height, a text doesn't go on in a second line.
+priv fn one_line(key: str, text: str, height: f32, style: ui.StyleId, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(height), align: .Center }) { mut v => v.text("text", text, style) }
+}
+
+priv fn list(m: Model, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: ink(LIST_BACK), pad: ui.Insets { left: 10.0, top: 12.0, right: 10.0, bottom: 0.0, specified: true } })
+    let up = m.containers.count { c => hemodock.docker.is_up(c.state) }
+    v.col("list", ui.Box { style: panel, w: .Fixed(if m.is_slim() { SLIM_LIST } else { LIST }), h: .Fill, gap: 8.0 }) { mut v =>
+        v.col("head", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 0.0, specified: true } }), w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("title", "Containers", v.style(words(TEXT, 16.0, ui.FACE_SEMIBOLD)))
+            v.text("count", if m.trouble != "" { "Can't reach Docker" } else { "${up} running, ${m.containers.len() - up} stopped" }, v.style(words(QUIET, 11.0, ui.FACE_REGULAR)))
+        }
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            let has_title = false
+            for g in groups(m.containers) {
+                if !g.is_up && !has_title {
+                    has_title = true
+                    v.text("stopped", "Stopped", v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 14.0, right: 0.0, bottom: 4.0, specified: true }, ..words(QUIET, 11.0, ui.FACE_SEMIBOLD) }))
+                }
+                if g.project != "" { project_row(m, g, mut v) }
+                if m.is_open(g) {
+                    let names: Vec<str> = [m.containers[i].name.clone() for i in g.members]
+                    for i in g.members { entry(m, m.containers[i], g.project, names, mut v) }
+                }
+            }
+        }
+    }
+}
+
+/// A small button in a row. It takes the click, and the row doesn't.
+priv fn small(key: str, icon: str, what: str, move msg: Msg, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { style: v.style(ui.Style { radius: 5.0, hover_bg: ink(EDGE) }), w: .Fixed(22.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, what)
+        symbol("icon", icon, 16.0, 12.0, QUIET, mut v)
+    }
+}
+
+/// A project: a click opens it or folds it away.
+priv fn project_row(m: Model, g: Group, mut v: ui.View<Msg>) {
+    let is_open = m.is_open(g)
+    let up = g.members.count { i => hemodock.docker.is_up(m.containers[i].state) }
+    let is_busy = g.members.count({ i => m.doing_to(m.containers[i].id) is .Some(_) }) > 0
+    // The picked container is in there, out of sight.
+    let has_picked = !is_open && g.members.count({ i => m.containers[i].id == m.picked }) > 0
+    let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets { left: 4.0, top: 6.0, right: 6.0, bottom: 6.0, specified: true }, bg: ink(if has_picked { PICKED } else { LIST_BACK }), hover_bg: ink(if has_picked { PICKED } else { LIST_HOVER }) })
+    let text = if is_busy { "Working…" } else { group_text(up, g.members.len()) }
+    v.row("project ${g.project}", ui.Box { style: row, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(Msg.Fold { project: g.project.clone() })
+        v.describe(if is_open { ui.EXPANDED } else { 0 }, "${g.project}, project, ${text}, ${if is_open { "open" } else { "folded" }}")
+        symbol("arrow", if is_open { "chevron.down" } else { "chevron.right" }, 12.0, 10.0, QUIET, mut v)
+        symbol("icon", "square.stack.3d.up.fill", 28.0, 19.0, if g.is_up { RED } else { GREY }, mut v)
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.decorative()
+            one_line("name", cut(g.project, 40), 16.0, v.style(words(if g.is_up { TEXT } else { QUIET }, 13.0, ui.FACE_SEMIBOLD)), mut v)
+            v.text("text", text, v.style(words(QUIET, 11.0, ui.FACE_REGULAR)))
+        }
+        if m.group_action(g) is .Some((does, ids)) {
+            let n = if ids.len() == 1 { "1 container" } else { "${ids.len()} containers" }
+            let is_stop = does is .Stop
+            small("do", if is_stop { "stop.fill" } else { "play.fill" }, "${if is_stop { "Stop" } else { "Start" }} ${n} of ${g.project}", Msg.DoAll { project: g.project.clone() }, mut v)
+        }
+        if m.can_delete(g) { small("delete", "trash", "Delete ${g.project}", Msg.DeleteAll { project: g.project.clone() }, mut v) }
+    }
+}
+
+// What a row says is said by the row itself, and its parts are left out for screen readers. Otherwise they'd take the click, and do nothing with
+// it. Only the small buttons are there on their own.
+priv fn entry(m: Model, c: hemodock.docker.Container, project: str, others: Vec<str>, mut v: ui.View<Msg>) {
+    let is_picked = c.id == m.picked
+    let is_up = hemodock.docker.is_up(c.state)
+    let (color, meaning) = health(c)
+    let refusal = m.refusal_of(c.id)
+    let what = if m.doing_to(c.id) is .Some(a) { words_for(a).1 } else if refusal != "" { refusal.clone() } else { c.image.clone() }
+    let row = v.style(ui.Style { radius: 8.0, pad: ui.Insets { left: if project == "" { 4.0 } else { 24.0 }, top: 6.0, right: 6.0, bottom: 6.0, specified: true }, bg: ink(if is_picked { PICKED } else { LIST_BACK }), hover_bg: ink(if is_picked { PICKED } else { LIST_HOVER }) })
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    v.row(c.id, ui.Box { style: row, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(Msg.Pick { id: c.id.clone() })
+        let used = if m.use_of(c) is .Some(u) { ", CPU ${cpu_text(u.cpu)}, memory ${memory_text(u.memory)}" } else { "" }
+        v.describe(if is_picked { ui.SELECTED } else { 0 }, "${c.name}, ${meaning}, ${what}${used}")
+        v.stack("tile", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+            v.decorative()
+            v.row("back", ui.Box { style: v.style(ui.Style { bg: ink(if is_up { tile(c.image) } else { EDGE }), radius: 7.0 }), w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                symbol("box", "shippingbox.fill", 20.0, 14.0, if is_up { 0xffffff } else { QUIET }, mut v)
+            }
+            v.col("corner", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                v.rect("dot", ui.Box { style: v.style(ui.Style { bg: ink(color), radius: 5.0, border: ink(if is_picked { PICKED } else { LIST_BACK }), border_w: 1.5 }), w: .Fixed(10.0), h: .Fixed(10.0) })
+            }
+        }
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.decorative()
+            one_line("name", cut(short_name(c.name, project, others), 60), 16.0, v.style(words(if is_up { TEXT } else { QUIET }, 13.0, ui.FACE_MEDIUM)), mut v)
+            one_line("image", cut(what, 60), 14.0, if refusal != "" && m.doing_to(c.id) is .None { v.style(words(0xff9aa5, 11.0, ui.FACE_REGULAR)) } else { quiet }, mut v)
+        }
+        if m.use_of(c) is .Some(u) {
+            v.col("use", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+                v.decorative()
+                v.text("cpu", cpu_text(u.cpu), quiet)
+                v.text("memory", memory_text(u.memory), quiet)
+            }
+        }
+        // A narrow window has no room for it, but the page about the container has the same link.
+        if !m.is_slim() && first_web(c) is .Some(p) { small("link", "link", "Open ${place_of(p)}, ${c.name}, in the browser", Msg.OpenPort { id: c.id.clone(), outside: p.outside }, mut v) }
+        for a in m.actions(c.id) {
+            let icon = match a { .Start | .Resume => "play.fill", .Stop => "stop.fill", .Delete => "trash", .Restart => "" }
+            // Restarting is on the container's own page.
+            if icon != "" { small(words_for(a).0, icon, "${words_for(a).0.replace("…", "")} ${c.name}", Msg.Do { id: c.id.clone(), action: a }, mut v) }
+        }
+    }
+}

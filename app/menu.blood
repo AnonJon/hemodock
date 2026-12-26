@@ -1,0 +1,72 @@
+/// Draws the menu at the left.
+namespace hemodock
+
+/// What the menu looks like where the window is: a dark red that white letters are easy to read on.
+priv const MARKED: u32 = 0xc22c42
+
+/// A line of the menu.
+priv struct Place {
+    key: str
+    /// The name of the Mac's symbol for it.
+    icon: str
+    name: str
+    /// A word about it, or empty.
+    about: str
+}
+
+/// One of the Mac's own symbols, in a square of `box` points. The Mac draws it, so it's as sharp as its own.
+priv fn symbol(key: str, name: str, box: f32, size: f32, rgb: u32, mut v: ui.View<Msg>) {
+    v.system_symbol(key, name, box, size, 1u8, .Color { color: ui.Color.from_rgb(rgb, 1.0) })
+    v.decorative()
+}
+
+priv fn menu(m: Model, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets { left: 10.0, top: TITLE_BAR, right: 10.0, bottom: 12.0, specified: true } })
+    let is_slim = m.is_menu_small()
+    v.col("menu", ui.Box { style: panel, w: .Fixed(if is_slim { SLIM_MENU } else { MENU }), h: .Fill, gap: 2.0 }) { mut v =>
+        v.row("brand", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: if is_slim { 0.0 } else { 6.0 }, top: 2.0, right: 0.0, bottom: 4.0, specified: true } }), w: .Fill, gap: 9.0, align: .Center, justify: if is_slim { .Center } else { .Start } }) { mut v =>
+            emblem("emblem", 28.0, PANEL, mut v)
+            if !is_slim {
+                name("name", 28.0, TEXT, mut v)
+                v.spacer("push", .Fill, .Fixed(0.0))
+                small("smaller", "sidebar.left", "Make the menu small", Msg.ToggleMenu, mut v)
+            }
+        }
+        if is_slim && !m.is_slim() { v.row("wider", ui.Box { w: .Fill, justify: .Center }) { mut v => small("button", "sidebar.left", "Show the whole menu", Msg.ToggleMenu, mut v) } }
+        section("docker", "Docker", is_slim, mut v)
+        goes_to(Place { key: "containers", icon: "shippingbox", name: "Containers", about: "" }, !m.is_on_disk && !m.shows_engine(), is_slim, Msg.ShowContainers, mut v)
+        let d = m.page.disk
+        for (key, icon, kind, size) in [("images", "opticaldisc", hemodock.docker.Kind.Image, d.images), ("volumes", "externaldrive", .Volume, d.volumes), ("cache", "hammer", .BuildCache, d.cache)] {
+            goes_to(Place { key: key.clone(), icon: icon.clone(), name: kind_title(kind), about: if m.page.has_looked { size_text(size) } else { "" } }, m.is_on_disk && m.page.kind == kind, is_slim, Msg.ShowDisk { kind }, mut v)
+        }
+        if !(m.power.room is .NoEngine) {
+            section("general", "General", is_slim, mut v)
+            goes_to(Place { key: "engine", icon: "cpu", name: "Engine", about: if m.has_to_choose() { "choose one" } else if m.power.choice is .Ours { which(m.power) } else { "" } }, m.shows_engine(), is_slim, Msg.ShowEngine, mut v)
+        }
+    }
+}
+
+priv fn section(key: str, title: str, is_slim: bool, mut v: ui.View<Msg>) {
+    if is_slim {
+        v.spacer(key, .Fill, .Fixed(10.0))
+    } else {
+        v.text(key, title, v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 10.0, right: 0.0, bottom: 4.0, specified: true }, ..words(QUIET, 11.0, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+/// A page to go to, with a word about it.
+priv fn goes_to(p: Place, is_open: bool, is_slim: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { radius: 7.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }, bg: ink(if is_open { MARKED } else { PANEL }), hover_bg: ink(if is_open { MARKED } else { 0x261c20 }) })
+    v.row(p.key, ui.Box { style: look, w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, justify: if is_slim { .Center } else { .Start } }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if is_open { ui.SELECTED } else { 0 }, if p.about == "" { p.name.clone() } else { "${p.name}, ${p.about}" })
+        symbol("icon", p.icon, 20.0, 14.0, if is_open { 0xffffff } else { RED }, mut v)
+        if !is_slim {
+            v.text("name", p.name, v.style(words(if is_open { 0xffffff } else { TEXT }, 13.0, ui.FACE_MEDIUM)))
+            v.decorative()
+            v.spacer("push", .Fill, .Fixed(0.0))
+            v.text("about", p.about, v.style(words(if is_open { 0xffd9de } else { QUIET }, 11.0, ui.FACE_REGULAR)))
+            v.decorative()
+        }
+    }
+}

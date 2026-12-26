@@ -1,7 +1,10 @@
-# Hemodock's engine, a test
+# Hemodock's engine
 
-A small Linux with Docker in it, for Macs with an Apple chip. The Hemodock app brings it along. It isn't ready for real use: see what's
-missing below.
+A small Linux with Docker in it, for Macs with an Apple chip. The Hemodock app brings it along.
+
+**This is an early version.** It has only run on one Mac, an M1 Pro with macOS 27. [What hasn't been tested
+yet](../README.md#not-tested-yet) is the same as for the app: other Macs and older macOS, the Mac's sleep, a power cut, changing networks, macOS's
+question about the local network, external and network disks, and running for many hours.
 
 In this folder:
 
@@ -27,7 +30,8 @@ something that Docker promises to survive. Containers made from this version on 
 **Questions.** `GET /hemodock` at the socket tells which build runs, how it is and how many containers run, without waking it.
 `POST /hemodock/stop` stops the containers and ends the engine.
 
-**Sleep of the Mac.** Linux's clock stands still while the Mac sleeps. The engine notices when it wakes up, and sets it right.
+**Sleep of the Mac.** Linux's clock stands still while the Mac sleeps. The engine is made to notice
+when it wakes up, and to set it right, but no test has put a Mac to sleep yet.
 
 **Ports.** What a container publishes is open at `localhost` as long as it runs, for TCP and UDP, and only programs on this Mac can use it.
 That's safer than Docker's own habit, which is to open every port to the whole network, and `docker ps` shows it as `127.0.0.1:8080`. Whoever

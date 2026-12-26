@@ -74,12 +74,12 @@ test "an engine that was switched off stays off" {
 
 test "it says how the engine is" {
     let m = ours()
-    for (state, n, want, short) in [("on", 0u64, "On", "Hemodock's, on"), ("on", 1u64, "On, with 1 container", "Hemodock's, on"), ("off", 0u64, "Asleep, because no container runs. It wakes up by itself.", "Hemodock's, asleep"), ("starting", 0u64, "Starting…", "Hemodock's, busy"), ("stopping", 3u64, "Stopping…", "Hemodock's, busy")] {
+    for (state, n, want, short) in [("on", 0u64, "On", "on"), ("on", 1u64, "On, with 1 container", "on"), ("off", 0u64, "Asleep, because no container runs. It wakes up by itself.", "asleep"), ("starting", 0u64, "Starting…", "starting"), ("stopping", 3u64, "Stopping…", "stopping")] {
         m.hear(hemodock.News.Engine(now(state, n)))
         assert hemodock.power_text(m.power) == want && hemodock.which(m.power) == short
     }
-    assert hemodock.stop_text(m.power, "Restart") == "Restart it, with its 3 containers"
-    assert hemodock.which(hemodock.Power {}) == "yours"
+    assert hemodock.stop_text(m.power, "Restart") == "Restart engine and 3 containers"
+    assert hemodock.which(hemodock.Power {}) == "another Docker"
 }
 
 test "the settings survive, and nonsense is no trouble" {
@@ -112,11 +112,22 @@ test "the engine is next to the program, unless someone says otherwise" {
 test "the context is added once, and one that's somebody else's stays" {
     provide { std.sys.MemFs } {
         let place = "/c/contexts/meta/8b5472aecd2090542bb6e18706b533c39f9312666779953d4c286f4a931df79a/meta.json"
-        for _ in 0..2 { assert hemodock.make_context("/c", "/d/a \"b\"/docker.sock")?.starts_with("Made.") }
+        assert !hemodock.has_context("/c", "/d/a \"b\"/docker.sock")
+        for _ in 0..2 { assert hemodock.make_context("/c", "/d/a \"b\"/docker.sock")? == hemodock.READY }
+        assert hemodock.has_context("/c", "/d/a \"b\"/docker.sock") && !hemodock.has_context("/c", "/other")
         assert std.sys.Fs.read_text(place)?.contains("\"Host\":\"unix:///d/a \\\"b\\\"/docker.sock\"")
         assert hemodock.make_context("/c", "/other")?.starts_with("There's another")
         assert !std.sys.Fs.read_text(place)?.contains("/other")
         // Which one the command uses is in this file.
         assert !std.sys.Fs.exists("/c/config.json")?
+    }
+}
+
+test "saving the menu never changes which Docker was chosen" {
+    let there = hemodock.Settings { engine: "ours", stays_on: .Some(false) }
+    for room in [hemodock.Room.Fixed, .NoEngine, .Free] {
+        let m = hemodock.Model { power: hemodock.power(there, room) }
+        m.change(hemodock.Msg.ToggleMenu)
+        assert m.settings(there) == hemodock.Settings { engine: "ours", stays_on: .Some(false), has_small_menu: .Some(true) }
     }
 }

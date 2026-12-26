@@ -1,0 +1,119 @@
+/// Draws the app's name. Its letters are made for it, with thick lines and round ends like those of the emblem, and corners like a container's.
+namespace hemodock
+
+/// A letter stands on the line where `y` is 0, and up is negative. Small letters are `SMALL` high, and tall ones `TALL_ONE`.
+priv const SMALL: f32 = 10.0
+priv const TALL_ONE: f32 = 15.0
+/// How wide most letters are, from the middle of one line to the middle of the other.
+priv const LETTER_WIDE: f32 = 8.6
+priv const CORNER: f32 = 2.6
+priv const THICK: f32 = 3.1
+/// From the end of a letter to the start of the next, between the middles of their lines.
+priv const NEXT: f32 = 5.1
+
+priv const QUARTER: f32 = 1.5707964
+
+/// A straight line of a letter, or a quarter of a circle around `x`, `y` that starts at the angle `from`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Stroke {
+    Line { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Corner { x: f32, y: f32, from: f32 }
+}
+
+priv fn line(x1: f32, y1: f32, x2: f32, y2: f32, mut all: Vec<Stroke>) { all.push(.Line { x1, y1, x2, y2 }) }
+
+/// The corners of a letter that goes from `x` to `right`.
+priv fn top_left(x: f32, mut all: Vec<Stroke>) { all.push(.Corner { x: x + CORNER, y: CORNER - SMALL, from: QUARTER * 2.0 }) }
+priv fn top_right(right: f32, mut all: Vec<Stroke>) { all.push(.Corner { x: right - CORNER, y: CORNER - SMALL, from: QUARTER * 3.0 }) }
+priv fn bottom_right(right: f32, mut all: Vec<Stroke>) { all.push(.Corner { x: right - CORNER, y: 0.0 - CORNER, from: 0.0 }) }
+priv fn bottom_left(x: f32, mut all: Vec<Stroke>) { all.push(.Corner { x: x + CORNER, y: 0.0 - CORNER, from: QUARTER }) }
+
+/// The bow of an `h`, and half of an `m`.
+priv fn bow(x: f32, right: f32, mut all: Vec<Stroke>) {
+    top_left(x, mut all)
+    line(x + CORNER, 0.0 - SMALL, right - CORNER, 0.0 - SMALL, mut all)
+    top_right(right, mut all)
+    line(right, CORNER - SMALL, right, 0.0, mut all)
+}
+
+/// The left side of a `c` and an `e`, open at the right.
+priv fn open_box(x: f32, top_end: f32, bottom_end: f32, mut all: Vec<Stroke>) {
+    line(top_end, 0.0 - SMALL, x + CORNER, 0.0 - SMALL, mut all)
+    top_left(x, mut all)
+    line(x, CORNER - SMALL, x, 0.0 - CORNER, mut all)
+    bottom_left(x, mut all)
+    line(x + CORNER, 0.0, bottom_end, 0.0, mut all)
+}
+
+priv fn whole_box(x: f32, mut all: Vec<Stroke>) {
+    let right = x + LETTER_WIDE
+    open_box(x, right - CORNER, right - CORNER, mut all)
+    top_right(right, mut all)
+    line(right, CORNER - SMALL, right, 0.0 - CORNER, mut all)
+    bottom_right(right, mut all)
+}
+
+/// The lines of the whole name, and how wide it is.
+pub fn name_strokes() -> (Vec<Stroke>, f32) {
+    let all: Vec<Stroke> = []
+    let x = THICK / 2.0
+    for letter in ["h", "e", "m", "o", "d", "o", "c", "k"] {
+        let right = x + LETTER_WIDE
+        match letter {
+            "h" => {
+                line(x, 0.0 - TALL_ONE, x, 0.0, mut all)
+                bow(x, right, mut all)
+            },
+            "e" => {
+                line(x, 0.0 - SMALL / 2.0, right, 0.0 - SMALL / 2.0, mut all)
+                line(right, 0.0 - SMALL / 2.0, right, CORNER - SMALL, mut all)
+                top_right(right, mut all)
+                open_box(x, right - CORNER, right - 0.8, mut all)
+            },
+            "m" => {
+                let half = LETTER_WIDE * 0.78
+                line(x, 0.0 - SMALL, x, 0.0, mut all)
+                bow(x, x + half, mut all)
+                bow(x + half, x + half * 2.0, mut all)
+                right = x + half * 2.0
+            },
+            "d" => {
+                whole_box(x, mut all)
+                line(right, 0.0 - TALL_ONE, right, 0.0, mut all)
+            },
+            "o" => whole_box(x, mut all),
+            "c" => {
+                open_box(x, right - 0.8, right - 0.8, mut all)
+                right -= 0.6
+            },
+            _ => {
+                line(x, 0.0 - TALL_ONE, x, 0.0, mut all)
+                line(right - 1.2, 0.0 - SMALL, x + 0.4, -4.2, mut all)
+                line(x + 2.9, -5.4, right - 0.6, 0.0, mut all)
+                right -= 0.6
+            },
+        }
+        x = right + NEXT
+    }
+    (all, x - NEXT + THICK / 2.0)
+}
+
+/// The name, for next to an emblem that is `beside` points wide. It stands a bit above the ends of the emblem's drips.
+priv fn name(key: str, beside: f32, rgb: u32, mut v: ui.View<Msg>) {
+    let scale = beside * 0.0271
+    let (all, wide) = name_strokes()
+    let foot = beside * 0.664
+    v.row(key, ui.Box { w: .Fixed(wide * scale), h: .Fixed(TALL / WIDE * beside) }) { mut v =>
+        v.describe(0, "Hemodock")
+        v.canvas_static("letters", ui.Size { w: wide * scale, h: TALL / WIDE * beside }) { mut c =>
+            let pen = ui.canvas.StrokeStyle { width: THICK * scale, ink: ui.Color.from_rgb(rgb, 1.0), caps: ui.CAP_ROUND }
+            for s in all {
+                match s {
+                    .Line { x1, y1, x2, y2 } => c.line(ui.canvas.Pt.new(x1 * scale, foot + y1 * scale), ui.canvas.Pt.new(x2 * scale, foot + y2 * scale), pen),
+                    .Corner { x, y, from } => c.arc(ui.canvas.Pt.new(x * scale, foot + y * scale), CORNER * scale, from, from + QUARTER, pen),
+                }
+            }
+        }
+        v.decorative()
+    }
+}

@@ -16,6 +16,9 @@ and open source, also at work, and needs no account. Written in [Blood](https://
 
 Heavy work inside a container and writing to its disk are about as fast in both. [How this was measured](#how-it-was-measured)
 
+**This is an early version.** It has only run on one Mac so far, so keep a copy of any data you can't lose.
+[What hasn't been tested yet](#not-tested-yet)
+
 ![Hemodock with made-up containers](docs/hemodock.png)
 
 It shows your containers, their logs and what they use. It can start and stop them, and clean up the disk.
@@ -48,7 +51,7 @@ what's in it.
 tried. Hemodock never starts it, stops it or changes its settings.
 
 Whichever you choose, the `docker` command goes on using the Docker that it used before. When you
-press “Add the context”, it also knows Hemodock's engine by name: `docker --context hemodock ps`.
+press “Connect”, it also knows Hemodock's engine by name: `docker --context hemodock ps`.
 Hemodock doesn't bring that command itself.
 
 In Hemodock's engine, a container's port is only open to this Mac. That's safer than Docker's own habit,
@@ -57,7 +60,8 @@ which is to open it to the whole network. To let your phone or another computer 
 
 When you open a container's port for the first time, macOS may ask whether Hemodock may find devices
 on the local network. The small Linux counts as one. If you say no, UDP ports don't
-work and large downloads from your containers are slower. Everything else works.
+work and large downloads from your containers are slower. Everything else should work, but nobody has
+tried that yet.
 
 To remove Hemodock, stop its engine under Engine, quit it, and delete it from Applications. What its
 containers, images and volumes hold goes when you delete `~/Library/Application Support/Hemodock`.
@@ -67,20 +71,27 @@ macOS blocks it until you allow it in System Settings, under Privacy & Security.
 
 ## What it does
 
-- Lists the containers, grouped by Compose project, and keeps the list up to date.
-- Starts, stops, restarts and resumes them. A slow one doesn't hold up the others.
-- Deletes stopped ones, after asking. It never deletes a running one, and leaves its image and volumes.
+- Lists the containers, with those of a Compose project folded together. A click on the project opens it or
+  folds it away.
+- Starts, stops, restarts and resumes them, one by one or a whole project at once. A slow one doesn't hold up
+  the others. A project's containers all start at the same time, not in the order of its Compose file.
+- Deletes stopped ones, or a whole stopped project, after asking. It never deletes a running one, and leaves its image and volumes.
+- Shows what a container is on its Info tab: its image, its addresses, its ports, and its volumes and
+  folders. A click on a port, or on the link button in the list, opens it in the browser.
 - Shows how much processor time and memory each one uses, every 2 seconds or so. 100% is one processor
-  kept busy.
-- Shows what fills the disk: images, volumes and the build cache. It deletes only what you pick, after
+  kept busy. The Stats tab has graphs of the last 5 minutes, or since Hemodock opened.
+- Shows what fills the disk, with a page each for images, volumes and the build cache. It deletes only what you pick, after
   asking, and nothing that a container needs. Volumes hold data, so you can only pick them one by one.
-- Shows a container's log live, starting with its last 5,000 lines. It keeps up to 50,000.
+- Shows a container's log live on the Logs tab, starting with its last 5,000 lines. It keeps up to 50,000.
 - Searches the log as you type.
+- Makes room when you need it: the button next to the name shrinks the menu to its icons, and Hemodock
+  remembers that. In a narrow window the menu is always small.
 - Goes on by itself when a container, or Docker, comes back.
 
 | Key | |
 | --- | --- |
-| ⌘F | search the log |
+| ⌘F | go to the log and search it |
+| ⌃⌘S | make the menu small, or wide again |
 | Esc | close the question or the open line, clear the search, or pick nothing |
 | ↑ ↓ | previous or next container |
 | Page Up, Page Down | scroll the log |
@@ -88,13 +99,26 @@ macOS blocks it until you allow it in System Settings, under Privacy & Security.
 
 Click a line to see all of it, with its time. Lines over 8,192 bytes are cut.
 
-![The disk page](docs/disk.png)
+![The page with the images](docs/images.png)
 
 Images share parts, so deleting one frees less than its size. Hemodock says how much comes free at
 least. If another Docker takes over before you say yes, nothing is deleted from that one.
 
 If other programs count on an image that no container uses, Docker doesn't know that, and
 neither does Hemodock.
+
+## Not tested yet
+
+Hemodock and its engine have only run on one MacBook Pro with an M1 Pro and macOS 27. Nobody has tried these yet:
+
+- **Other Macs and older macOS.** It's made for macOS 15 and newer. Before macOS 27, files in the Mac's folders are
+  slower, and memory only comes back when the engine sleeps.
+- **The Mac going to sleep** and waking up while containers run.
+- **A power cut.** What was saved in the last 2 or 3 seconds may be lost.
+- **Changing networks:** turning a VPN on or off, or moving to another Wi-Fi.
+- **macOS's question about the local network,** and what happens if you say no.
+- **Folders on external or network disks.**
+- **Running for many hours** without a break.
 
 ## Build it
 

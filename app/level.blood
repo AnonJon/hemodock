@@ -1,0 +1,63 @@
+/// Which lines of a log are about something that went wrong. Many programs write everything to the error output, so that alone says nothing.
+namespace hemodock
+
+/// How far into a line its level is looked for.
+priv const LEVEL_WITHIN: u64 = 200
+
+priv const BAD: [str; 9] = ["ERROR", "ERR", "FATAL", "PANIC", "CRITICAL", "CRIT", "ALERT", "EMERG", "SEVERE"]
+priv const CALM: [str; 8] = ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "LOG", "HINT"]
+
+priv fn is_letter(b: u8) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+priv fn is_big(word: str) -> bool {
+    for i in 0..word.len() { if word.byte(i) > 90 { return false } }
+    true
+}
+
+/// Without minding capitals.
+priv fn is_one_of(word: str, all: [str]) -> bool {
+    for w in all { if w.len() == word.len() && find(word, w) is .Some(_) { return true } }
+    false
+}
+
+/// Whether the line says that something went wrong: by the first level in it, or as programs do when they crash.
+pub fn is_bad(text: str) -> bool {
+    let end = std.num.min(text.len(), LEVEL_WITHIN)
+    let at: u64 = 0
+    let is_first = true
+    while at < end {
+        if !is_letter(text.byte(at)) {
+            at += 1
+            continue
+        }
+        let from = at
+        while at < end && is_letter(text.byte(at)) { at += 1 }
+        let word = text[from..at]
+        let before: u8 = if from == 0 { 32 } else { text.byte(from - 1) }
+        let after: u8 = if at < text.len() { text.byte(at) } else { 32 }
+        if is_level(text, word, from, before, after, is_first) {
+            if is_one_of(word, BAD) { return true }
+            if is_one_of(word, CALM) { return false }
+        }
+        // `TypeError: x is not a function`, `java.lang.IllegalStateException: closed`
+        if after == 58 && (word.ends_with("Error") || word.ends_with("Exception")) { return true }
+        is_first = false
+    }
+    text.starts_with("Traceback (most recent call last)") || text.contains("' panicked at ")
+}
+
+/// Whether `word` stands where a level does, and not in a name, an address or a sentence.
+priv fn is_level(text: str, word: str, from: u64, before: u8, after: u8, is_first: bool) -> bool {
+    // A part of something longer: `/ERROR`, `ERROR_CODE`, `ERROR-7`, `ERR2`, or a word with other letters in it.
+    for b in [before, after] { if b == 47 || b == 95 || b == 45 || b == 46 || b >= 48 && b <= 57 || b >= 128 { return false } }
+    // `[error]`, `<error>`, `level=error`
+    if before == 91 && after == 93 || before == 60 && after == 62 || before == 61 { return true }
+    // `"level":"error"`, but not `"error":null`
+    if before == 34 && after == 34 {
+        let at = from - 1
+        while at > 0 && text.byte(at - 1) == 32 { at -= 1 }
+        return at > 0 && text.byte(at - 1) == 58
+    }
+    // `error: no such file`, and `ERROR` anywhere
+    is_first && after == 58 || is_big(word) && after != 61
+}

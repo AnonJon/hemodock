@@ -1,16 +1,8 @@
-/// The disk page: what's on the disk, and what's picked to go. Nothing here talks to Docker or draws.
+/// The pages about the disk: the images, volumes or build cache on it, and what's picked to go. Nothing here talks to Docker or draws.
 namespace hemodock
 
 /// How tall a row of the disk page is, in points.
 pub const DISK_ROW: f32 = 38.0
-
-/// One row of the page.
-@derive(Copy, std.Eq, std.Show)
-pub enum Row {
-    Title(hemodock.docker.Kind)
-    /// The thing at this place in `things`.
-    Item(u64)
-}
 
 /// How far the deleting is.
 @derive(Copy, std.Eq, std.Show)
@@ -21,7 +13,10 @@ pub struct Progress {
 
 pub struct Page {
     disk: hemodock.docker.Disk = hemodock.docker.Disk {}
-    rows: Vec<Row> = []
+    /// What's in view.
+    kind: hemodock.docker.Kind = .Image
+    /// The places in `things` of all that's of that kind.
+    rows: Vec<u64> = []
     /// Whether each of the things is picked.
     picks: Vec<bool> = []
     /// Docker is adding it all up.
@@ -48,15 +43,24 @@ pub fn Page.show(mut p: Page, disk: hemodock.docker.Disk) {
     p.is_asking = false
     p.disk = disk.clone()
     p.picks = [false for _ in 0..disk.things.len()]
-    p.rows = []
-    for i in 0..disk.things.len() {
-        let kind = disk.things[i].kind
-        if i == 0 || disk.things[i - 1].kind != kind { p.rows.push(.Title(kind)) }
-        p.rows.push(.Item(i))
-    }
+    p.list()
 }
 
-pub fn Page.can_pick(p: Page, i: u64) -> bool { i < p.picks.len() && !p.disk.things[i].is_used && !p.is_looking && p.deleting is .None }
+priv fn Page.list(mut p: Page) { p.rows = [i for i in 0..p.disk.things.len() if p.disk.things[i].kind == p.kind] }
+
+/// Shows another kind. What was picked before is out of view then, so it isn't picked any more.
+pub fn Page.turn_to(mut p: Page, kind: hemodock.docker.Kind) {
+    if kind == p.kind { return }
+    p.pick_nothing()
+    p.is_asking = false
+    p.outcome = ""
+    p.kind = kind
+    p.top = 0
+    p.rest = 0.0
+    p.list()
+}
+
+pub fn Page.can_pick(p: Page, i: u64) -> bool { i < p.picks.len() && p.disk.things[i].kind == p.kind && !p.disk.things[i].is_used && !p.is_looking && p.deleting is .None }
 
 pub fn Page.toggle(mut p: Page, i: u64) { if p.can_pick(i) { p.picks[i] = !p.picks[i] } }
 

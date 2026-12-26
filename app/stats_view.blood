@@ -1,0 +1,85 @@
+/// Draws the page with a container's graphs.
+namespace hemodock
+
+priv const BLUE: u32 = 0x6ea8fe
+priv const GRAPH: f32 = 120.0
+/// The room for the numbers next to a graph.
+priv const SCALE: f32 = 58.0
+
+priv fn stats(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    let past = m.past(c.id)
+    if past.len() == 0 {
+        let (title, hint) = if hemodock.docker.is_up(c.state) { ("Measuring…", "The first numbers come within a few seconds.") } else { ("Nothing to show", "This container isn't running, so it uses no processor time and no memory.") }
+        message(title, hint, mut v)
+        return
+    }
+    let use_ = m.use_of(c)
+    let most_cpu: f64 = 0.0
+    let most_memory: u64 = 0
+    let cpu: Vec<(u64, Option<f64>)> = []
+    let memory: Vec<(u64, Option<f64>)> = []
+    for x in past {
+        if x.cpu is .Some(n) { most_cpu = std.num.max(most_cpu, n) }
+        most_memory = std.num.max(most_memory, x.memory)
+        cpu.push((x.at_ns, x.cpu))
+        memory.push((x.at_ns, .Some(x.memory.to_f64())))
+    }
+    let top_cpu = top_of(most_cpu, 1.0)
+    let top_memory = top_of(most_memory.to_f64(), 10_000_000.0)
+    let processor = Graph { title: "Processor", now: if use_ is .Some(u) { cpu_text(u.cpu) } else { "–" }, most: cpu_text(.Some(most_cpu)), top: "${top_cpu.to_u64()}%", top_value: top_cpu, values: move cpu, rgb: RED }
+    let store = Graph { title: "Memory", now: if use_ is .Some(u) { memory_text(u.memory) } else { "–" }, most: memory_text(most_memory), top: memory_text(top_memory.to_u64()), top_value: top_memory, values: move memory, rgb: BLUE }
+    v.scroll("stats ${c.id}", ui.Box { w: .Fill, h: .Fill, style: v.style(sheet()) }) { mut v =>
+        v.col("cards", ui.Box { w: .Fixed(m.card_width()), gap: 14.0 }) { mut v =>
+            graph("cpu", processor, m, mut v)
+            graph("memory", store, m, mut v)
+            v.text_box("hint", "100% is one processor kept busy. The graphs begin when Hemodock opens.", .Fill, .Hug, v.style(words(QUIET, 11.0, ui.FACE_REGULAR)))
+        }
+    }
+}
+
+priv struct Graph {
+    title: str
+    now: str
+    /// The highest it was.
+    most: str
+    /// What its upper edge stands for, in words.
+    top: str
+    top_value: f64
+    values: Vec<(u64, Option<f64>)>
+    rgb: u32
+}
+
+priv fn graph(key: str, g: Graph, m: Model, mut v: ui.View<Msg>) {
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    let width = std.num.max(40.0, m.card_width() - 28.0 - SCALE - 8.0)
+    let line = pieces(g.values, m.now_ns, g.top_value, width, GRAPH)
+    v.col(key, ui.Box { style: v.style(card()), w: .Fill }) { mut v =>
+        v.describe(0, "${g.title}, now ${g.now}, peak ${g.most} in the last 5 minutes")
+        v.col("inside", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(14.0) }), w: .Fill, gap: 12.0 }) { mut v =>
+            v.row("numbers", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", g.title, v.style(words(TEXT, 13.0, ui.FACE_SEMIBOLD)))
+                v.spacer("push", .Fill, .Fixed(0.0))
+                v.text("most", "peak ${g.most}", quiet)
+                v.text("now", g.now, v.style(words(g.rgb, 18.0, ui.FACE_SEMIBOLD)))
+            }
+            v.row("graph", ui.Box { w: .Fill, h: .Fixed(GRAPH), gap: 8.0 }) { mut v =>
+                v.canvas_static("line", ui.Size { w: width, h: GRAPH }) { mut c =>
+                    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(EDGE, 1.0) }
+                    for y in [0.5f32, GRAPH / 2.0, GRAPH - 0.5] { c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), grid) }
+                    let pen = ui.canvas.StrokeStyle { width: 1.75, ink: ui.Color.from_rgb(g.rgb, 1.0) }
+                    for p in line { c.line(ui.canvas.Pt.new(p.x1, p.y1), ui.canvas.Pt.new(p.x2, p.y2), pen) }
+                }
+                v.col("scale", ui.Box { w: .Fixed(SCALE), h: .Fill }) { mut v =>
+                    v.text("top", g.top, quiet)
+                    v.spacer("push", .Fixed(0.0), .Fill)
+                    v.text("zero", "0", quiet)
+                }
+            }
+            v.row("times", ui.Box { w: .Fixed(width), align: .Center }) { mut v =>
+                v.text("then", "5 minutes ago", quiet)
+                v.spacer("push", .Fill, .Fixed(0.0))
+                v.text("now", "now", quiet)
+            }
+        }
+    }
+}

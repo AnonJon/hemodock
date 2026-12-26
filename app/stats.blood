@@ -1,0 +1,87 @@
+/// What the containers used in the last minutes, for the graphs.
+namespace hemodock
+
+/// How far back the graphs go.
+pub const REACH_NS: u64 = 300_000_000_000
+
+/// Moments that are further apart than this have no line between them. Nobody looked then, such as when the computer was asleep.
+priv const GAP_NS: u64 = 20_000_000_000
+
+/// The most moments that are kept of one container. A graph can't draw more lines than that.
+pub const MOST: u64 = 150
+
+/// What a container used at one moment.
+@derive(Copy, std.Eq, std.Show)
+pub struct Moment {
+    at_ns: u64
+    /// In percent of one processor.
+    cpu: Option<f64>
+    /// In bytes.
+    memory: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct Past {
+    id: str
+    /// The oldest one first.
+    moments: Vec<Moment>
+}
+
+pub fn Model.remember(mut m: Model, at_ns: u64, all: Vec<Use>) {
+    m.now_ns = at_ns
+    for u in all {
+        let now = Moment { at_ns, cpu: u.cpu, memory: u.memory }
+        let is_known = false
+        for p in mut m.pasts {
+            if p.id != u.id { continue }
+            is_known = true
+            p.moments.push(now)
+            if p.moments.len() > MOST { p.moments.drop_front(1) }
+        }
+        if !is_known { m.pasts.push(Past { id: u.id.clone(), moments: [now] }) }
+    }
+    for p in mut m.pasts {
+        // They come in order, so the ones that are too old are all in front.
+        while p.moments.len() > 0 && p.moments[0].at_ns + REACH_NS < at_ns { p.moments.drop_front(1) }
+    }
+    m.pasts.retain { p => p.moments.len() > 0 }
+}
+
+/// What container `id` used in the last minutes, the oldest first.
+pub fn Model.past(m: Model, id: str) -> Vec<Moment> { if m.pasts.find({ p => p.id == id }) is .Some(p) { p.moments.clone() } else { [] } }
+
+/// The lowest of 1, 2, 5, 10, 20, 50 and so on that leaves some room above `most`, but at least `least`.
+pub fn top_of(most: f64, least: f64) -> f64 {
+    let ten = least
+    loop {
+        for n in [1.0f64, 2.0, 5.0] { if ten * n >= most * 1.05 { return ten * n } }
+        ten = ten * 10.0
+    }
+}
+
+/// A piece of a graph's line.
+@derive(Copy, std.Eq, std.Show)
+pub struct Piece {
+    x1: f32
+    y1: f32
+    x2: f32
+    y2: f32
+}
+
+/// The line through `values`, in a graph `width` by `height` whose right edge is `now_ns` and whose upper edge is `top`.
+pub fn pieces(values: Vec<(u64, Option<f64>)>, now_ns: u64, top: f64, width: f32, height: f32) -> Vec<Piece> {
+    let all: Vec<Piece> = []
+    let last: Option<(u64, f32, f32)> = .None
+    for (at, value) in values {
+        let .Some(n) = value else {
+            last = .None
+            continue
+        }
+        if at > now_ns || now_ns - at > REACH_NS { continue }
+        let x = (width.to_f64() * (REACH_NS + at - now_ns).to_f64() / REACH_NS.to_f64()).to_f32()
+        let y = height * (1.0 - std.num.min(1.0, std.num.max(0.0, n / top)).to_f32())
+        if last is .Some((before, x1, y1)) && at - before <= GAP_NS { all.push(Piece { x1, y1, x2: x, y2: y }) }
+        last = .Some((at, x, y))
+    }
+    all
+}

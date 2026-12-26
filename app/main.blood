@@ -52,7 +52,7 @@ pub fn main() -> u8 {
         // The tests set the two HEMODOCK ones.
         let h = home(std.sys.Process.self_path() ?? "", user, Home { engine: std.sys.Env.var("HEMODOCK_ENGINE") ?? "", data: std.sys.Env.var("HEMODOCK_HOME") ?? "" })
         let room: Room = if h.engine == "" { .NoEngine } else if docker_host != "" { .Fixed } else { .Free }
-        try { show(yours, h, std.sys.Env.var("DOCKER_CONFIG") ?? "${user}/.docker", power(load(h), room))? } catch {
+        try { show(yours, h, std.sys.Env.var("DOCKER_CONFIG") ?? "${user}/.docker", power(load(h), room), load(h).has_small_menu ?? false, has_command(user))? } catch {
             e => {
                 std.sys.Stdio.eprintln("hemodock: ${std.text.show(e)}")
                 1
@@ -62,14 +62,16 @@ pub fn main() -> u8 {
 }
 
 /// Shows the window until it's closed. `yours` is where Docker could be when it's not Hemodock's own engine that is shown.
-priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power) -> u8
+priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power, has_small_menu: bool, has_command: bool) -> u8
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<Window, Msg>()
     defer r.close()
-    let m = Model { power: first.clone() }
+    let m = Model { power: first.clone(), has_small_menu }
     let ours: Vec<str> = [h.socket()]
     loop {
         let is_ours = m.power.choice is .Ours
+        m.power.has_command = has_command
+        m.power.has_context = has_context(docker, h.socket())
         if is_ours { m.begin(.Start) }
         if is_ours { show_one(mut r, mut m, ours, h, docker)? } else { show_one(mut r, mut m, yours, h, docker)? }
         if !m.is_leaving {
@@ -77,7 +79,7 @@ priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power) -> u8
             if is_ours && !m.power.stays_on { scope { let _ = (try hemodock.docker.stop_engine(h.socket(), std.tasks.scope_token())).ok() } }
             return 0
         }
-        m = Model { width: m.width, height: m.height, power: power(m.power.settings(), .Free), is_on_engine: true }
+        m = Model { width: m.width, height: m.height, power: power(m.power.settings(), .Free), is_on_engine: m.is_on_engine, has_small_menu: m.has_small_menu }
     }
 }
 
@@ -91,6 +93,8 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
     defer std.sync.Channel.release(move box)
     let jobs = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move jobs)
+    let links = std.sync.Channel.new<Link>(0)
+    defer std.sync.Channel.release(move links)
     let chores = std.sync.Channel.new<Chore>(0)
     defer std.sync.Channel.release(move chores)
     let orders = std.sync.Channel.new<Order>(0)
@@ -103,11 +107,13 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
         let workers = fork { work(places, orders, box, bell, stop) }
         let watcher = fork { watch(places, engine, box, bell, stop) }
         let reader = fork { read_logs(places, jobs, box, bell) }
+        let opener = fork { open_links(links, box, bell, stop) }
         let cleaner = fork { clean(places, chores, box, bell, stop) }
         let keeper = fork { tend(h, docker, errands, box, bell, stop) }
-        run(mut r, mut m, h, box, jobs, orders, chores, errands, ear)
+        run(mut r, mut m, h, box, jobs, links, orders, chores, errands, ear)
         // Everyone who waits for the window has to hear that it's gone.
         jobs.close()
+        links.close()
         orders.close()
         chores.close()
         errands.close()
@@ -115,14 +121,15 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
         stop.cancel()
         std.tasks.Task.join_ok(move watcher)
         std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move opener)
         std.tasks.Task.join_ok(move workers)
         std.tasks.Task.join_ok(move cleaner)
         std.tasks.Task.join_ok(move keeper)
     }
 }
 
-priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, errands: std.sync.Channel<Errand>, ear: std.os.Fd) needs { std.sys.Net, std.sys.Fs, ui.WindowHost } {
-    let saved = m.power.settings()
+priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, links: std.sync.Channel<Link>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, errands: std.sync.Channel<Errand>, ear: std.os.Fd) needs { std.sys.Net, std.sys.Fs, ui.WindowHost } {
+    let saved = m.settings(load(h))
     let heard = std.bytes.Bytes.with_capacity(256)
     loop {
         let goes_on = r.next(mut m,
@@ -144,12 +151,13 @@ priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.s
                 }
                 change(mut m, msg, mut cmds)
                 if m.take_job() is .Some(job) { let _ = jobs.try_send(move job) }
-                if m.take_order() is .Some(order) { let _ = orders.try_send(move order) }
+                if m.take_link() is .Some(link) { let _ = links.try_send(move link) }
+                while m.take_order() is .Some(order) { let _ = orders.try_send(move order) }
                 if m.take_chore() is .Some(chore) { let _ = chores.try_send(move chore) }
                 if m.take_errand() is .Some(errand) { let _ = errands.try_send(errand) }
             })
-        if m.power.settings() != saved {
-            saved = m.power.settings()
+        if m.settings(saved) != saved {
+            saved = m.settings(load(h))
             if (try save(h, saved)) is .Err(e) { m.power.trouble = "Your choice couldn't be saved: ${std.text.show(e)}" }
         }
         if !goes_on || m.is_leaving { return }
@@ -157,7 +165,8 @@ priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.s
 }
 
 priv fn declare(m: Model, mut sh: ui.app.Shell<Window, Msg>) {
-    sh.window(.Main, "Hemodock", 1100.0, 700.0)
+    // Any smaller, and the buttons no longer say all that they do. It still fits half of a laptop's screen.
+    sh.window_with(.Main, "Hemodock", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1200.0, h: 700.0 }, min: .Some(ui.app.Size { w: 750.0, h: 420.0 }) } })
     sh.on_change { w => Msg.Resize { width: w.w, height: w.h } }
 }
 
@@ -167,7 +176,7 @@ priv fn change(mut m: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Where the search field is in the window.
-pub fn find_field() -> ui.Id { ui.Id.root().child("all").child("window").child("main").child("head").child("find") }
+pub fn find_field() -> ui.Id { ui.Id.root().child("all").child("window").child("main").child("head").child("tools").child("find") }
 
 priv fn show_demo() -> u8 needs { ui.WindowHost } {
     let r = ui.app.Runner.open<Window, Msg>()
@@ -180,7 +189,9 @@ priv fn show_demo() -> u8 needs { ui.WindowHost } {
             |mut m, move msg, mut cmds| {
                 change(mut m, msg, mut cmds)
                 if m.take_job() is .Some(job) { demo_log(mut m, job) }
-                if m.take_order() is .Some(order) { demo_act(mut m, order) }
+                // There's nothing behind it.
+                let _ = m.take_link()
+                while m.take_order() is .Some(order) { demo_act(mut m, order) }
                 if m.take_chore() is .Some(chore) { demo_clean(mut m, chore) }
                 if m.take_errand() is .Some(errand) { demo_run(mut m, errand) }
             })

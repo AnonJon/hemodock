@@ -45,9 +45,22 @@ pub fn watch(places: Vec<str>, engine: str, box: std.sync.Channel<News>, bell: s
                 now.insert(c.id.clone(), s)
             }
             before = move now
-            tell(box, bell, News.Uses(move uses))
+            tell(box, bell, News.Uses { at_ns: std.sys.Clock.now(), all: move uses })
         }
         let _ = stop.wait_timeout(PAUSE_NS)
+    }
+}
+
+/// Opens links in the browser as they come. Returns when `links` is closed, or `stop` is cancelled.
+pub fn open_links(links: std.sync.Channel<Link>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    while (try links.recv()) is .Ok(link) {
+        if stop.is_cancelled() { return }
+        let c = std.sys.command("/usr/bin/open")
+        c.args = [link.url.clone()]
+        c.timeout_ns = 10_000_000_000
+        let is_open = if (try std.sys.Process.run_status(c)) is .Ok(out) { out.status is .Code(0) } else { false }
+        if !is_open { tell(box, bell, News.NotOpened { id: link.id.clone(), why: "The browser didn't open ${link.url}." }) }
     }
 }
 
@@ -186,6 +199,7 @@ pub fn tend(h: Home, docker: str, errands: std.sync.Channel<Errand>, box: std.sy
                 if why == "" { start_engine(h) } else { (why, false) }
             },
             .MakeContext => (try { make_context(docker, h.socket())? } catch { e => "That didn't work: ${std.text.show(e)}", }, false),
+            .Copy { what } => (copy(command_text(what)), false),
         }
         tell(box, bell, News.Ran { errand, why, is_old })
     }
@@ -200,6 +214,16 @@ priv fn start_engine(h: Home) -> (str, bool) needs { std.sys.Process } {
     if out.status is .Code(0) { return ("", false) }
     if out.status is .Code(3) { return ("", true) }
     (if out.stderr.trim() == "" { "The engine doesn't start." } else { out.stderr.trim().clone() }, false)
+}
+
+/// Puts `text` on the clipboard. Returns what went wrong.
+priv fn copy(text: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/osascript")
+    // The text goes in as it is, and never as a part of the script.
+    c.args = ["-e", "on run argv", "-e", "set the clipboard to item 1 of argv", "-e", "end run", text.clone()]
+    c.timeout_ns = 10_000_000_000
+    let out = try { std.sys.Process.run_status(c)? } catch { e => return "It couldn't be copied: ${std.text.show(e)}", }
+    if out.status is .Code(0) { "" } else { "It couldn't be copied." }
 }
 
 /// Asks the engine to stop, and waits until it has. Returns what went wrong.

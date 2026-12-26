@@ -1,0 +1,17 @@
+namespace hemodock.web_tests
+
+priv fn port(outside: u16, inside: u16) -> hemodock.docker.Port { hemodock.docker.Port { outside, inside } }
+
+test "only what could be a website is a link" {
+    assert hemodock.is_web(port(32768, 7777)) && !hemodock.is_web(port(8080, 5432)) && hemodock.is_web(port(5432, 80))
+    assert !hemodock.is_web(hemodock.docker.Port { outside: 80, inside: 80, is_udp: true })
+    assert hemodock.url(port(8080, 80)) == "http://localhost:8080" && hemodock.url(port(9443, 8443)) == "https://localhost:9443"
+    assert hemodock.url(hemodock.docker.Port { outside: 80, inside: 80, host: "[fe80::1]" }) == "http://[fe80::1]:80"
+}
+
+priv fn mount(from: str) -> hemodock.docker.Mount { hemodock.docker.Mount { kind: .Volume, from: from.clone(), to: "/x", can_write: true } }
+
+test "a volume without a name of its own shows the start of its number" {
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert hemodock.mount_text(mount(long)) == "unnamed, 0123456789ab" && hemodock.mount_text(mount("shop_data")) == "shop_data"
+}

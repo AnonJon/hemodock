@@ -1,0 +1,24 @@
+/// Which lines of a log get the colour for trouble.
+namespace hemodock.level_tests
+
+test "lines about trouble are found, however programs write that" {
+    for text in [
+        "ERROR: relation \"users\" does not exist", "2026-12-25 05:07:32.123 UTC [71] ERROR:  duplicate key", "2026-12-25 05:07:32 UTC [1] FATAL:  the database system is starting up",
+        "2026/12/25 05:07:32 [error] 29#29: *1 open() failed", "[crit] no memory", "time=\"2026-12-25T05:07:32Z\" level=error msg=\"no route\"", "{\"level\":\"error\",\"msg\":\"no\"}",
+        "{\"ts\":1, \"level\": \"fatal\"}", "error: payment service took too long", "Error: Cannot find module 'x'", "panic: runtime error: index out of range", "npm ERR! code 1",
+        "TypeError: x is not a function", "java.lang.IllegalStateException: closed", "Traceback (most recent call last):", "thread 'main' panicked at src/main.rs:3:5:", "<ERR> no",
+    ] { assert "${text} ${hemodock.is_bad(text)}" == "${text} true" }
+}
+
+test "normal lines aren't, also when they come from the error output or speak of errors" {
+    for text in [
+        "", " ", "2026/12/25 05:07:32 INFO [secrets] at-rest encryption ready", "2026/12/25 05:07:32 [exec] agent processes run as uid 10001", "time=\"2026-12-25\" level=info msg=\"no error\"",
+        "{\"level\":\"info\",\"error\":null}", "{\"error\":null,\"ok\":true}", "GET /error 404", "GET /ERROR 200", "0 errors, 0 warnings", "done without error", "INFO retrying after ERROR",
+        "ERROR_CODE is 0", "WARN: slow", "err=<nil>", "ERROR=0", "2026-12-25 05:07:32 UTC [1] LOG:  database system is ready", "[notice] 1#1: start worker processes", "ünï ERRÖR", "Terror: a film", "mirror: ok",
+    ] { assert "${text} ${hemodock.is_bad(text)}" == "${text} false" }
+}
+
+test "it only looks at the start of a very long line, and is safe with any letters" {
+    assert !hemodock.is_bad("${"é ".repeat(200)}ERROR")
+    for n in 190..205 { let _ = hemodock.is_bad("${"x".repeat(n)}é ERROR: ö") }
+}

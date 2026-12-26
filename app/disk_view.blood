@@ -1,4 +1,4 @@
-/// Draws the disk page.
+/// Draws the pages about images, volumes and the build cache.
 namespace hemodock
 
 /// `1.4 GB`, `36 MB`, or `<1 MB`.
@@ -6,11 +6,20 @@ pub fn size_text(bytes: u64) -> str { if bytes > 0 && bytes < 500_000 { "<1 MB" 
 
 pub fn kind_title(k: hemodock.docker.Kind) -> str { match k { .Image => "Images", .Volume => "Volumes", .BuildCache => "Build cache" } }
 
+priv fn nothing_of(k: hemodock.docker.Kind) -> str { match k { .Image => "No images", .Volume => "No volumes", .BuildCache => "No build cache" } }
+
+/// How much there is of what's in view, and how much of it no container needs.
+pub fn disk_facts(p: Page) -> str {
+    let (all, one, many) = match p.kind { .Image => (p.disk.images, "image", "images"), .Volume => (p.disk.volumes, "volume", "volumes"), .BuildCache => return size_text(p.disk.cache) }
+    let unused = p.rows.count { i => !p.disk.things[i].is_used }
+    "${size_text(all)}   ${commas(p.rows.len())} ${if p.rows.len() == 1 { one } else { many }}   ${commas(unused)} not in use"
+}
+
 priv fn disk_page(m: Model, mut v: ui.View<Msg>) {
     disk_head(m, mut v)
     let p = m.page
     if p.rows.len() == 0 {
-        let (title, hint) = if p.trouble != "" { ("Can't look at the disk", p.trouble.clone()) } else if p.is_looking || !p.has_looked { ("Adding it all up…", "This can take Docker a few seconds.") } else { ("Nothing here", "Docker keeps nothing on the disk.") }
+        let (title, hint) = if p.trouble != "" { ("Can't look at the disk", p.trouble.clone()) } else if p.is_looking || !p.has_looked { ("Adding it all up…", "This can take Docker a few seconds.") } else { (nothing_of(p.kind), "") }
         message(title, hint, mut v)
     } else {
         disk_rows(m, mut v)
@@ -27,19 +36,19 @@ priv fn disk_head(m: Model, mut v: ui.View<Msg>) {
     let plain = v.style(button(TEXT))
     v.col("head", ui.Box { style: area, w: .Fill, h: .Fixed(DISK_HEAD), gap: 10.0 }) { mut v =>
         v.row("title", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-            v.text("name", "Disk", title)
+            v.text("name", kind_title(p.kind), title)
             v.spacer("push", .Fill, .Fixed(0.0))
+            if p.rows.len() > 0 && p.deleting is .None && !p.is_looking {
+                if p.picked().len() > 0 { v.button_styled("nothing", "Pick nothing", plain, Msg.PickNothing) }
+                if p.kind is .Image {
+                    v.button_styled("unnamed", "Pick unnamed", plain, Msg.PickImages { only_unnamed: true })
+                    v.button_styled("unused", "Pick all unused", plain, Msg.PickImages { only_unnamed: false })
+                }
+            }
             if p.is_looking { v.text("looking", "Adding it all up…", quiet) } else if p.deleting is .None { v.button_styled("again", "Look again", plain, Msg.LookAgain) }
         }
         v.row("facts", ui.Box { w: .Fill, h: .Fixed(16.0), align: .Center }) { mut v =>
-            if p.trouble != "" { v.text("trouble", cut(p.trouble, 110), bad) } else { v.text("sizes", "Images ${size_text(p.disk.images)}   Volumes ${size_text(p.disk.volumes)}   Build cache ${size_text(p.disk.cache)}", quiet) }
-        }
-        v.row("picks", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-            if p.rows.len() > 0 && p.deleting is .None && !p.is_looking {
-                v.button_styled("unnamed", "Pick unnamed images", plain, Msg.PickImages { only_unnamed: true })
-                v.button_styled("unused", "Pick all unused images", plain, Msg.PickImages { only_unnamed: false })
-                v.button_styled("nothing", "Pick nothing", plain, Msg.PickNothing)
-            }
+            if p.trouble != "" { v.text("trouble", cut(p.trouble, 110), bad) } else { v.text("sizes", disk_facts(p), quiet) }
         }
     }
 }
@@ -51,13 +60,7 @@ priv fn disk_rows(m: Model, mut v: ui.View<Msg>) {
     v.stack("body", ui.Box { style: area, w: .Fill, h: .Fixed(m.disk_height()) }) { mut v =>
         v.col("rows", ui.Box { w: .Fill }) { mut v =>
             for r in first..end {
-                match p.rows[r] {
-                    .Title(kind) => {
-                        let title = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 0.0, specified: true }, ..words(QUIET, 11.0, ui.FACE_SEMIBOLD) })
-                        v.row_ix(r - first, ui.Box { style: title, w: .Fill, h: .Fixed(DISK_ROW), align: .Center }) { mut v => v.text("kind", kind_title(kind), v.style(words(QUIET, 11.0, ui.FACE_SEMIBOLD))) }
-                    },
-                    .Item(i) => item(p, i, r - first, mut v),
-                }
+                item(p, p.rows[r], r - first, mut v)
             }
         }
     }
@@ -80,13 +83,20 @@ priv fn item(p: Page, i: u64, at: u64, mut v: ui.View<Msg>) {
             v.spacer("no_box", .Fixed(16.0), .Fixed(16.0))
         } else {
             v.on_click(Msg.Toggle { thing: i })
-            v.describe(0, if is_picked { "picked" } else { "not picked" })
-            v.stack("box", ui.Box { style: box, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if is_picked { v.text_box("tick", "✓", .Fill, .Fill, tick) } }
+            v.describe(if is_picked { ui.SELECTED } else { 0 }, "${cut(t.name, 60)}, ${if t.made == "" { "" } else { "${t.made}, " }}${size_note(t)}, ${if is_picked { "picked" } else { "not picked" }}")
+            v.stack("box", ui.Box { style: box, w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
+                v.decorative()
+                if is_picked { v.text_box("tick", "✓", .Fill, .Fill, tick) }
+            }
         }
+        // One that's in use can't be clicked, so its parts speak for themselves.
         v.text("name", cut(t.name, 60), name)
+        if !t.is_used { v.decorative() }
         v.text("made", t.made, quiet)
+        if !t.is_used { v.decorative() }
         v.spacer("push", .Fill, .Fixed(0.0))
         v.text("size", size_note(t), quiet)
+        if !t.is_used { v.decorative() }
     }
 }
 
@@ -114,7 +124,7 @@ pub fn disk_state(p: Page) -> str {
     let all = p.picked()
     if all.len() > 0 { return "${things(all.len())} picked, which frees at least ${size_text(frees(all))}" }
     if p.outcome != "" { return p.outcome.clone() }
-    "Pick what can go. What a container needs can't be picked."
+    if p.rows.len() == 0 { "" } else { match p.kind { .BuildCache => "Pick it to clear it. The next builds take longer then.", _ => "Pick what can go. What a container needs can't be picked." } }
 }
 
 /// What goes when the answer is yes, one line for each kind.

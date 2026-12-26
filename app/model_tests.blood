@@ -11,7 +11,7 @@ pub fn lines(from: u64, to: u64) -> Vec<hemodock.docker.Line> {
 pub fn containers(ids: Vec<str>) -> hemodock.News { hemodock.News.Containers([container(id, .Running) for id in ids]) }
 
 test "the first container's log is read at once" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a", "b"]))
     assert m.take_job() == .Some(hemodock.Job { number: 1, id: "a" }) && m.take_job() is .None
     m.hear(containers(["a", "b"]))
@@ -19,7 +19,7 @@ test "the first container's log is read at once" {
 }
 
 test "picking another container starts its log from nothing, and late lines of the old one don't show" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a", "b"]))
     m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
     m.change(hemodock.Msg.Open { line: 2 })
@@ -35,7 +35,7 @@ test "picking another container starts its log from nothing, and late lines of t
 }
 
 test "a search stays when another container is picked" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a", "b"]))
     m.change(hemodock.Msg.Search { query: "3" })
     m.change(hemodock.Msg.Pick { id: "b" })
@@ -46,7 +46,7 @@ test "a search stays when another container is picked" {
 }
 
 test "a container that was stopped and starts again goes on where its log was" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a"]))
     m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
     m.hear(hemodock.News.LogEnded { job: 1, why: "" })
@@ -60,12 +60,12 @@ test "a container that was stopped and starts again goes on where its log was" {
 }
 
 test "what's on screen stays when Docker goes away, and it's told" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     assert hemodock.nothing(m).0 == "Looking for Docker…"
     m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
     assert hemodock.nothing(m) == ("No Docker", "Docker isn't running.")
     m.hear(containers([]))
-    assert hemodock.nothing(m).0 == "No containers"
+    assert m.is_empty()
     m.hear(containers(["a"]))
     m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 5) })
     m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
@@ -75,7 +75,7 @@ test "what's on screen stays when Docker goes away, and it's told" {
 }
 
 test "the arrow keys stop at both ends of the list" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.change(hemodock.Msg.Step { by: 1 })
     m.hear(containers(["a", "b", "c"]))
     for (by, want) in [(-1i64, "a"), (1i64, "b"), (1i64, "c"), (1i64, "c"), (-1i64, "b")] {
@@ -85,7 +85,7 @@ test "the arrow keys stop at both ends of the list" {
 }
 
 test "a line opens in full, and closes again" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a"]))
     m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 500) })
     let whole = m.log.height
@@ -102,7 +102,7 @@ test "a line opens in full, and closes again" {
 }
 
 test "the window's size decides how many lines are in view" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a"]))
     m.hear(hemodock.News.Lines { job: 1, lines: lines(0, 500) })
     m.change(hemodock.Msg.Resize { width: 900.0, height: hemodock.HEAD + hemodock.FOOT + 180.0 })
@@ -116,7 +116,7 @@ test "the window's size decides how many lines are in view" {
 priv fn order(id: str, action: hemodock.docker.Action) -> Option<hemodock.Order> { .Some(hemodock.Order { id: id.clone(), action }) }
 
 test "stopping happens at once, and only once until it's done" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a", "b"]))
     m.change(hemodock.Msg.Do { id: "a", action: .Stop })
     assert m.take_order() == order("a", .Stop) && m.take_order() is .None && m.doing_to("a") == .Some(hemodock.docker.Action.Stop)
@@ -132,63 +132,63 @@ test "stopping happens at once, and only once until it's done" {
 }
 
 test "nothing is done that doesn't fit the container any more" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a"]))
     for a in [hemodock.docker.Action.Start, .Resume, .Delete] { m.change(hemodock.Msg.Do { id: "a", action: a }) }
     m.change(hemodock.Msg.Do { id: "gone", action: .Stop })
-    assert m.take_order() is .None && m.asks_about == ""
+    assert m.take_order() is .None && m.asks_about.len() == 0
 }
 
 test "deleting asks first, and only a yes to that question deletes" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     let all: Vec<hemodock.docker.Container> = [container("a", .Exited), container("b", .Exited)]
     m.hear(hemodock.News.Containers(all.clone()))
     m.change(hemodock.Msg.Do { id: "a", action: .Delete })
-    assert m.asks_about == "a" && m.take_order() is .None
+    assert m.asks_about == ["a"] && m.take_order() is .None
     m.change(hemodock.Msg.Keep)
-    m.change(hemodock.Msg.Delete { id: "a" })
-    assert m.asks_about == "" && m.take_order() is .None
+    m.change(hemodock.Msg.Delete { ids: ["a"] })
+    assert m.asks_about.len() == 0 && m.take_order() is .None
     m.change(hemodock.Msg.Do { id: "a", action: .Delete })
     m.change(hemodock.Msg.EscapeKey)
-    assert m.asks_about == ""
+    assert m.asks_about.len() == 0
     m.change(hemodock.Msg.Do { id: "a", action: .Delete })
-    m.change(hemodock.Msg.Delete { id: "b" })
-    m.change(hemodock.Msg.Delete { id: "" })
+    m.change(hemodock.Msg.Delete { ids: ["b"] })
+    m.change(hemodock.Msg.Delete { ids: [] })
     assert m.take_order() is .None
     m.change(hemodock.Msg.Do { id: "a", action: .Delete })
     m.hear(hemodock.News.Containers(all.clone()))
-    m.change(hemodock.Msg.Delete { id: "a" })
-    assert m.take_order() == order("a", .Delete) && m.asks_about == ""
+    m.change(hemodock.Msg.Delete { ids: ["a"] })
+    assert m.take_order() == order("a", .Delete) && m.asks_about.len() == 0
 }
 
 test "the question goes away when the container starts, is gone or isn't picked any more" {
     let started: Vec<hemodock.docker.Container> = [container("a", .Running), container("b", .Exited)]
     let gone: Vec<hemodock.docker.Container> = [container("b", .Exited)]
     for after in [started, gone] {
-        let m = hemodock.Model {}
+        let m = hemodock.Model { tab: .Logs }
         m.hear(hemodock.News.Containers([container("a", .Exited), container("b", .Exited)]))
         m.change(hemodock.Msg.Do { id: "a", action: .Delete })
         m.hear(hemodock.News.Containers(after.clone()))
-        assert m.asks_about == ""
-        m.change(hemodock.Msg.Delete { id: "a" })
-        assert m.asks_about == "" && m.take_order() is .None
+        assert m.asks_about.len() == 0
+        m.change(hemodock.Msg.Delete { ids: ["a"] })
+        assert m.asks_about.len() == 0 && m.take_order() is .None
     }
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(hemodock.News.Containers([container("a", .Exited), container("b", .Exited)]))
     m.change(hemodock.Msg.Do { id: "a", action: .Delete })
     m.change(hemodock.Msg.Pick { id: "b" })
-    assert m.asks_about == ""
+    assert m.asks_about.len() == 0
 }
 
 test "a refusal shows with its own container until something else is tried" {
-    let m = hemodock.Model {}
+    let m = hemodock.Model { tab: .Logs }
     m.hear(containers(["a", "b"]))
     m.change(hemodock.Msg.Do { id: "a", action: .Stop })
     m.hear(hemodock.News.Done { id: "a", why: "Docker says: no (500)" })
-    assert m.refusal == "Docker says: no (500)" && m.doing.len() == 0
+    assert m.refusal_of(m.picked) == "Docker says: no (500)" && m.doing.len() == 0
     m.change(hemodock.Msg.Do { id: "a", action: .Stop })
-    assert m.refusal == ""
+    assert m.refusal_of(m.picked) == ""
     m.change(hemodock.Msg.Pick { id: "b" })
     m.hear(hemodock.News.Done { id: "a", why: "Docker says: no (500)" })
-    assert m.refusal == ""
+    assert m.refusal_of(m.picked) == ""
 }

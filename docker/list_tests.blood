@@ -8,6 +8,19 @@ test "a container is read with everything the window shows" {
     }]
 }
 
+test "addresses, volumes and folders are read" {
+    let text = r#"[{"Id":"a","Ports":[{"IP":"10.0.0.7","PrivatePort":53,"PublicPort":53,"Type":"udp"},{"IP":"fe80::1","PrivatePort":80,"PublicPort":80,"Type":"tcp"}],"NetworkSettings":{"Networks":{"web":{"IPAddress":"172.18.0.2","Gateway":"x"},"db":{"IPAddress":"172.19.0.2"},"none":{"IPAddress":""}}},"Mounts":[{"Type":"volume","Name":"data","Source":"/var/lib/docker/volumes/data/_data","Destination":"/data","RW":true},{"Type":"bind","Source":"/Users/me/site","Destination":"/a","RW":false},{"Type":"tmpfs","Destination":"/tmp","RW":true}]},{"Id":"b","NetworkSettings":{"Networks":null},"Mounts":null},{"Id":"c","NetworkSettings":null}]"#
+    let got = hemodock.docker.read_containers(text)?
+    assert got[0].ports == [hemodock.docker.Port { outside: 53, inside: 53, is_udp: true, host: "10.0.0.7" }, hemodock.docker.Port { outside: 80, inside: 80, host: "[fe80::1]" }]
+    assert got[0].addresses == [hemodock.docker.Address { network: "db", ip: "172.19.0.2" }, hemodock.docker.Address { network: "web", ip: "172.18.0.2" }]
+    assert got[0].mounts == [
+        hemodock.docker.Mount { kind: .Folder, from: "/Users/me/site", to: "/a", can_write: false },
+        hemodock.docker.Mount { kind: .Volume, from: "data", to: "/data", can_write: true },
+        hemodock.docker.Mount { kind: .Memory, from: "", to: "/tmp", can_write: true },
+    ]
+    for c in got[1..3] { assert c.addresses.len() == 0 && c.mounts.len() == 0 }
+}
+
 test "ports always come in the same order" {
     let got = hemodock.docker.read_containers(r#"[{"Id":"a","Ports":[{"PrivatePort":1,"PublicPort":9002},{"PrivatePort":2,"PublicPort":9001}]}]"#)?
     assert got[0].ports == [hemodock.docker.Port { outside: 9001, inside: 2 }, hemodock.docker.Port { outside: 9002, inside: 1 }]

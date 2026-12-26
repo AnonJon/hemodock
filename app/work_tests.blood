@@ -39,7 +39,8 @@ priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
         .Ok(.NoContainers { why }) => why.clone(),
         .Ok(.Lines { job, lines }) => "job ${job}: ${lines[0].text}",
         .Ok(.LogEnded { job, why }) => "job ${job} ended${why}",
-        .Ok(.Uses(all)) => "uses ${hemodock.cpu_text(all[0].cpu)}",
+        .Ok(.Uses { all, .. }) => "uses ${hemodock.cpu_text(all[0].cpu)}",
+        .Ok(.NotOpened { id, why }) => "${id} not opened: ${why}",
         .Ok(.Done { id, why }) => "done with ${id}${why}",
         .Ok(.OnDisk(d)) => "disk with ${d.things.len()}",
         .Ok(.NoDisk { why }) => why.clone(),
@@ -247,6 +248,26 @@ test "what Docker refuses gets another turn while others go, and then it's told"
             std.tasks.Task.join_ok(move cleaner)
             let deletes: Vec<str> = [q.clone() for q in std.tasks.Task.join_ok(move docker) if q.starts_with("DELETE")]
             assert deletes == ["DELETE /images/base", "DELETE /images/busy", "DELETE /images/child", "DELETE /images/base", "DELETE /images/busy", "DELETE /images/busy"]
+        }
+    }
+}
+
+test "a link that nothing can open is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(4)
+        defer std.sync.Channel.release(move box)
+        let links = std.sync.Channel.new<hemodock.Link>(0)
+        defer std.sync.Channel.release(move links)
+        scope {
+            let stop = std.tasks.scope_token()
+            let opener = fork { hemodock.open_links(links, box, bell, stop) }
+            let _ = links.try_send(hemodock.Link { id: "a", url: "hemodock-no-such-thing://x" })
+            assert next(box) == "a not opened: The browser didn't open hemodock-no-such-thing://x."
+            links.close()
+            std.tasks.Task.join_ok(move opener)
         }
     }
 }

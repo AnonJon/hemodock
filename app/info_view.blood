@@ -1,0 +1,123 @@
+/// Draws the page with what a container is, and the cards that this and the graphs are on.
+namespace hemodock
+
+priv const LINK: u32 = 0xff7f8e
+priv const LINE: u32 = 0x2a2024
+
+/// How wide the cards are. In a wide window they'd be hard to read if they filled it.
+pub fn Model.card_width(m: Model) -> f32 { std.num.min(820.0, std.num.max(120.0, m.main_width() - 32.0)) }
+
+/// The part under the tabs.
+priv fn sheet() -> ui.Style { ui.Style { pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0, specified: true } } }
+
+priv fn card() -> ui.Style { ui.Style { bg: ink(PANEL), radius: 10.0, clip_children: true } }
+
+priv fn padded(left: f32) -> ui.Style { ui.Style { pad: ui.Insets { left, top: 0.0, right: 14.0, bottom: 0.0, specified: true } } }
+
+priv fn info(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    let all = about(c)
+    // Another container has another key, so that its page starts at the top.
+    v.scroll("info ${c.id}", ui.Box { w: .Fill, h: .Fill, style: v.style(sheet()) }) { mut v =>
+        v.col("cards", ui.Box { w: .Fixed(m.card_width()), gap: 18.0 }) { mut v =>
+            v.col("what", ui.Box { style: v.style(card()), w: .Fill }) { mut v =>
+                for i in 0..all.len() { fact(i, all[i].0, all[i].1, mut v) }
+            }
+            if c.ports.len() > 0 { ports(m, c, mut v) }
+            if c.mounts.len() > 0 { mounts(m, c, mut v) }
+        }
+    }
+}
+
+/// What the first card says.
+pub fn about(c: hemodock.docker.Container) -> Vec<(str, str)> {
+    let id = c.id[0..std.num.min(12u64, c.id.len())].clone()
+    let all: Vec<(str, str)> = [("Name", c.name.clone()), ("ID", id), ("Image", c.image.clone()), ("Status", c.status.clone())]
+    if c.project != "" { all.push(("Project", c.project.clone())) }
+    for a in c.addresses { all.push((if c.addresses.len() == 1 { "Address inside Docker" } else { "Address in ${a.network}" }, a.ip.clone())) }
+    all
+}
+
+priv fn fact(at: u64, name: str, value: str, mut v: ui.View<Msg>) {
+    v.col("fact ${at}", ui.Box { w: .Fill }) { mut v =>
+        if at > 0 { v.rect("line", ui.Box { style: v.style(ui.Style { bg: ink(LINE) }), w: .Fill, h: .Fixed(1.0) }) }
+        v.row("row", ui.Box { style: v.style(padded(14.0)), w: .Fill, h: .Fixed(36.0), gap: 16.0, align: .Center }) { mut v =>
+            v.text("name", cut(name, 40), v.style(words(TEXT, 13.0, ui.FACE_REGULAR)))
+            v.spacer("push", .Fill, .Fixed(0.0))
+            v.text("value", cut(value, 60), v.style(words(QUIET, 13.0, ui.FACE_REGULAR)))
+        }
+    }
+}
+
+priv fn table_title(title: str, mut v: ui.View<Msg>) {
+    v.row("title", ui.Box { style: v.style(padded(14.0)), w: .Fill }) { mut v => v.text("text", title, v.style(words(TEXT, 13.0, ui.FACE_SEMIBOLD))) }
+}
+
+/// How wide column `at` of a table is. The first one says the most, and the other two share the rest.
+priv fn Model.column_width(m: Model, at: u64) -> f32 { (m.card_width() - 28.0 - 24.0) * if at == 0 { 0.44 } else { 0.28 } }
+
+/// The names of a table's columns.
+priv fn table_columns(m: Model, names: Vec<str>, mut v: ui.View<Msg>) {
+    v.row("columns", ui.Box { style: v.style(ui.Style { bg: ink(LINE), ..padded(14.0) }), w: .Fill, h: .Fixed(28.0), gap: 12.0, align: .Center }) { mut v =>
+        for i in 0..names.len() {
+            v.row("column ${i}", ui.Box { w: .Fixed(m.column_width(i)) }) { mut v => one_line("name", names[i], 16.0, v.style(words(QUIET, 11.0, ui.FACE_MEDIUM)), mut v) }
+        }
+    }
+}
+
+/// A row of a table. The first text is a link when a click on it does something, with `icon` next to it.
+priv fn cells(m: Model, at: u64, texts: Vec<str>, icon: str, says: str, move does: Option<Msg>, mut v: ui.View<Msg>) {
+    let plain = v.style(words(TEXT, 13.0, ui.FACE_REGULAR))
+    v.row("row ${at}", ui.Box { style: v.style(ui.Style { bg: ink(if at % 2 == 1 { 0x1f181b } else { PANEL }), ..padded(14.0) }), w: .Fill, h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+        let is_link = does is .Some(_)
+        if move does is .Some(msg) {
+            v.row("link", ui.Box { w: .Fixed(m.column_width(0)), h: .Fixed(24.0), gap: 5.0, align: .Center }) { mut v =>
+                v.on_click(move msg)
+                v.describe(0, says)
+                v.text("text", texts[0], v.style(words(LINK, 13.0, ui.FACE_MEDIUM)))
+                v.decorative()
+                symbol("icon", icon, 12.0, 9.0, LINK, mut v)
+            }
+        }
+        for i in 0..texts.len() {
+            if i > 0 || !is_link { v.row("cell ${i}", ui.Box { w: .Fixed(m.column_width(i)) }) { mut v => one_line("text", texts[i], 18.0, plain, mut v) } }
+        }
+    }
+}
+
+priv fn ports(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    v.col("ports", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        table_title("Ports", mut v)
+        v.col("card", ui.Box { style: v.style(card()), w: .Fill }) { mut v =>
+            table_columns(m, ["On this Mac", "In the container", "Protocol"], mut v)
+            for i in 0..c.ports.len() {
+                let p = c.ports[i]
+                let does: Option<Msg> = if is_web(p) && hemodock.docker.is_up(c.state) { .Some(Msg.OpenPort { id: c.id.clone(), outside: p.outside }) } else { .None }
+                cells(m, i, [place_of(p), "${p.inside}", if p.is_udp { "UDP" } else { "TCP" }], "arrow.up.right", "Open ${place_of(p)} in the browser", move does, mut v)
+            }
+        }
+    }
+}
+
+/// What a mount is called in the table.
+pub fn mount_text(x: hemodock.docker.Mount) -> str {
+    match x.kind {
+        // One without a name of its own has a long number.
+        .Volume => if x.from.len() == 64 && !x.from.contains("-") && !x.from.contains("_") { "unnamed, ${x.from[0..12]}" } else { cut(x.from, 60) },
+        .Memory => "only in memory",
+        _ => if x.from == "" { "unknown" } else { cut(x.from, 80) },
+    }
+}
+
+priv fn mounts(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    v.col("mounts", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        table_title("Volumes and folders", mut v)
+        v.col("card", ui.Box { style: v.style(card()), w: .Fill }) { mut v =>
+            table_columns(m, ["From", "In the container", "Access"], mut v)
+            for i in 0..c.mounts.len() {
+                let x = c.mounts[i]
+                let does: Option<Msg> = if x.kind is .Volume { .Some(Msg.ShowDisk { kind: .Volume }) } else { .None }
+                cells(m, i, [mount_text(x), cut(x.to, 80), if x.can_write { "read and write" } else { "read only" }], "chevron.right", "${mount_text(x)}, show the volumes", move does, mut v)
+            }
+        }
+    }
+}

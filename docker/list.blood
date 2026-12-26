@@ -6,10 +6,33 @@ namespace hemodock.docker
 pub enum State { Running, Paused, Restarting, Created, Exited, Dead, Unknown }
 
 /// A port that this computer passes on to a container.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct Port {
     pub outside: u16
     pub inside: u16
+    pub is_udp: bool = false
+    /// Where on this computer it answers: `localhost`, unless it's only passed on at another address.
+    pub host: str = "localhost"
+}
+
+/// Where a container is in one of Docker's own networks.
+@derive(std.Eq, std.Show)
+pub struct Address {
+    pub network: str
+    pub ip: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MountKind { Volume, Folder, Memory, Other }
+
+/// Something from outside a container that it finds at `to`.
+@derive(std.Eq, std.Show)
+pub struct Mount {
+    pub kind: MountKind
+    /// The volume's name, or the path of the folder. Empty for one in memory.
+    pub from: str
+    pub to: str
+    pub can_write: bool
 }
 
 /// One container.
@@ -25,13 +48,34 @@ pub struct Container {
     /// The Compose project it belongs to, or empty.
     pub project: str
     pub ports: Vec<Port>
+    pub addresses: Vec<Address> = []
+    pub mounts: Vec<Mount> = []
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 @std.Json(rename_all: "PascalCase")
 struct RawPort {
     private_port: u16 = 0
     public_port: u16 = 0
+    @std.Json(rename: "IP", omit_empty: true) ip: str = ""
+    @std.Json(rename: "Type", omit_empty: true) kind: str = ""
+}
+
+@derive(std.Json)
+struct RawNetwork { @std.Json(rename: "IPAddress", omit_empty: true) ip: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawNetworks { @std.Json(omit_empty: true) networks: Option<Map<str, RawNetwork>> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawMount {
+    @std.Json(rename: "Type", omit_empty: true) kind: str = ""
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(omit_empty: true) source: str = ""
+    @std.Json(omit_empty: true) destination: str = ""
+    @std.Json(rename: "RW") can_write: bool = true
 }
 
 @derive(std.Json)
@@ -44,6 +88,8 @@ struct RawContainer {
     @std.Json(omit_empty: true) status: str = ""
     @std.Json(omit_empty: true) ports: Option<Vec<RawPort>> = .None
     @std.Json(omit_empty: true) labels: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true) network_settings: Option<RawNetworks> = .None
+    @std.Json(omit_empty: true) mounts: Option<Vec<RawMount>> = .None
 }
 
 /// Reads Docker's answer to `GET /containers/json`: the running ones first, then by project and name.
@@ -64,12 +110,19 @@ priv fn container(r: RawContainer) -> Container {
     let names = r.names ?? []
     let ports: Vec<Port> = []
     for p in r.ports ?? [] {
-        let port = Port { outside: p.public_port, inside: p.private_port }
+        let port = Port { outside: p.public_port, inside: p.private_port, is_udp: p.kind == "udp", host: host(p.ip) }
         // Docker lists a port twice when it answers on both kinds of internet address.
-        if port.outside != 0 && !ports.contains(port) { ports.push(port) }
+        if port.outside != 0 && !ports.contains(port) { ports.push(move port) }
     }
     // Docker gives them in another order every time.
     ports.sort_by { a, b => a.outside.cmp(b.outside) }
+    let addresses: Vec<Address> = []
+    if r.network_settings is .Some(s) && s.networks is .Some(all) {
+        for (network, n) in all.entries() { if n.ip != "" { addresses.push(Address { network: network.clone(), ip: n.ip.clone() }) } }
+    }
+    addresses.sort_by { a, b => a.network.cmp(b.network) }
+    let mounts: Vec<Mount> = [mount(x) for x in r.mounts ?? []]
+    mounts.sort_by { a, b => a.to.cmp(b.to) }
     Container {
         id: r.id.clone()
         name: if names.len() == 0 { short(r.id) } else if names[0].starts_with("/") { names[0][1..names[0].len()].clone() } else { names[0].clone() }
@@ -79,7 +132,21 @@ priv fn container(r: RawContainer) -> Container {
         is_unhealthy: r.status.contains("(unhealthy)")
         project: (r.labels ?? Map.new()).get("com.docker.compose.project") ?? ""
         ports
+        addresses
+        mounts
     }
+}
+
+priv fn host(ip: str) -> str {
+    match ip {
+        "" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" => "localhost",
+        _ => if ip.contains(":") { "[${ip}]" } else { ip.clone() },
+    }
+}
+
+priv fn mount(r: RawMount) -> Mount {
+    let kind: MountKind = match r.kind { "volume" => .Volume, "bind" => .Folder, "tmpfs" => .Memory, _ => .Other }
+    Mount { kind, from: if kind is .Volume { r.name.clone() } else { r.source.clone() }, to: r.destination.clone(), can_write: r.can_write }
 }
 
 /// An image's name without the long number that says exactly which one it is.

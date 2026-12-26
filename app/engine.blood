@@ -16,13 +16,15 @@ pub enum Room {
     Free
 }
 
-/// What stays when the window closes.
+/// What stays when Hemodock closes.
 @derive(std.Eq, std.Json, std.Show)
 pub struct Settings {
     /// `ours`, `yours`, or empty when nobody chose yet.
     @std.Json(omit_empty: true) pub engine: str = ""
     /// The engine stays on when Hemodock closes, as long as containers run.
     @std.Json(omit_empty: true) pub stays_on: Option<bool> = .None
+    /// The menu only shows its icons, also in a wide window.
+    @std.Json(omit_empty: true) pub has_small_menu: Option<bool> = .None
 }
 
 /// Where everything of the engine is.
@@ -36,6 +38,25 @@ pub struct Home {
 
 pub fn Home.socket(h: Home) -> str { "${h.data}/run/docker.sock" }
 
+/// What to type in a terminal to get a first container.
+@derive(Copy, std.Eq, std.Show)
+pub enum Command {
+    /// Gets the `docker` command itself.
+    Install
+    /// Starts a container in Hemodock's engine.
+    RunOurs
+    /// Starts one in the Docker that the command uses anyway.
+    RunYours
+}
+
+pub fn command_text(c: Command) -> str {
+    match c {
+        .Install => "brew install docker",
+        .RunOurs => "docker --context hemodock run -d -p 8080:80 nginx",
+        .RunYours => "docker run -d -p 8080:80 nginx",
+    }
+}
+
 /// Something to do about the engine.
 @derive(Copy, std.Eq, std.Show)
 pub enum Errand {
@@ -46,6 +67,8 @@ pub enum Errand {
     Restart
     /// Lets the `docker` command find it, when asked to.
     MakeContext
+    /// Puts a command on the clipboard. This one has nothing to do with the engine.
+    Copy { what: Command }
 }
 
 /// What the window knows about the engine.
@@ -66,6 +89,12 @@ pub struct Power {
     pub trouble: str = ""
     /// How making the context went.
     pub context: str = ""
+    /// The `docker` command can find the engine.
+    pub has_context: bool = false
+    /// This Mac has the `docker` command.
+    pub has_command: bool = true
+    /// The command that was copied last.
+    pub copied: Option<Command> = .None
     /// How often it was started again without having been on in between.
     pub tries: u64 = 0
 }
@@ -141,11 +170,29 @@ pub fn save(h: Home, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError }
 /// The folder of the context `hemodock`. Docker names it after the SHA-256 of that name.
 priv const CONTEXT: str = "contexts/meta/8b5472aecd2090542bb6e18706b533c39f9312666779953d4c286f4a931df79a"
 
+/// What `make_context` says when it worked.
+pub const READY: str = "Ready. Use it with: docker --context hemodock ps"
+
+priv fn context_text(socket: str) -> str {
+    "{\"Name\":\"hemodock\",\"Metadata\":{\"Description\":\"Hemodock's engine\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode("unix://${socket}")},\"SkipTLSVerify\":false}}}"
+}
+
+/// Whether the `docker` command knows the engine at `socket` already.
+pub fn has_context(folder: str, socket: str) -> bool needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read("${folder}/${CONTEXT}/meta.json") ?? []) == context_text(socket)
+}
+
+/// Whether this Mac has the `docker` command, in one of the places where it's usually put. `user` is the user's own folder.
+pub fn has_command(user: str) -> bool needs { std.sys.Fs } {
+    for at in ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "${user}/.orbstack/bin/docker", "${user}/.docker/bin/docker"] { if std.sys.Fs.exists(at) ?? false { return true } }
+    false
+}
+
 /// Tells the `docker` command about the engine at `socket`, under the name `hemodock`. Which Docker it uses doesn't change. `folder` is where the
 /// command keeps its settings. Returns what to say about it.
 pub fn make_context(folder: str, socket: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let place = "${folder}/${CONTEXT}"
-    let want = "{\"Name\":\"hemodock\",\"Metadata\":{\"Description\":\"Hemodock's engine\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode("unix://${socket}")},\"SkipTLSVerify\":false}}}"
+    let want = context_text(socket)
     if std.sys.Fs.exists("${place}/meta.json")? {
         let there = std.text.from_utf8_lossy(std.sys.Fs.read("${place}/meta.json")?)
         if there != want { return "There's another context named hemodock already, and it stays as it is." }
@@ -153,5 +200,5 @@ pub fn make_context(folder: str, socket: str) -> str needs { std.sys.Fs } fails 
         std.sys.Fs.make_dir_all(place)?
         std.sys.write_text("${place}/meta.json", want)?
     }
-    "Made. Use it with: docker --context hemodock ps"
+    READY.clone()
 }

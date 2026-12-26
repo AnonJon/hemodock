@@ -1,0 +1,20 @@
+/// Which ports open in a browser, and how.
+namespace hemodock
+
+/// What usually answers at these isn't a website: mail, names, databases, queues and remote control.
+priv const NO_WEB: [u16; 20] = [22, 25, 53, 465, 587, 1025, 1433, 1521, 2181, 3306, 3389, 5432, 5672, 5900, 6379, 9042, 9092, 11211, 26379, 27017]
+
+/// Whether a browser could show what's at `p`. It goes by the number inside the container, which says more than the one outside.
+pub fn is_web(p: hemodock.docker.Port) -> bool {
+    if p.is_udp { return false }
+    for n in NO_WEB { if n == p.inside { return false } }
+    true
+}
+
+/// `localhost:8080`
+pub fn place_of(p: hemodock.docker.Port) -> str { "${p.host}:${p.outside}" }
+
+pub fn url(p: hemodock.docker.Port) -> str { "${if p.inside == 443 || p.inside == 8443 { "https" } else { "http" }}://${place_of(p)}" }
+
+/// The port that a container's link button opens.
+pub fn first_web(c: hemodock.docker.Container) -> Option<hemodock.docker.Port> { if hemodock.docker.is_up(c.state) { c.ports.find { p => is_web(p) } } else { .None } }

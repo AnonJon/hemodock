@@ -1,10 +1,20 @@
 /// Made-up containers, to look around in without Docker.
 namespace hemodock
 
+priv const DEMO_MOMENTS: u64 = 142
+
+priv fn volume(from: str, to: str) -> hemodock.docker.Mount { hemodock.docker.Mount { kind: .Volume, from: from.clone(), to: to.clone(), can_write: true } }
+
 priv fn made_up(id: str, name: str, image: str, state: hemodock.docker.State, status: str, project: str, ports: Vec<u16>) -> hemodock.docker.Container {
     hemodock.docker.Container {
         id: id.clone(), name: name.clone(), image: image.clone(), state, status: status.clone(), is_unhealthy: status.contains("(unhealthy)"), project: project.clone()
         ports: [hemodock.docker.Port { outside: p, inside: p } for p in ports]
+        addresses: if state is .Exited { [] } else { [hemodock.docker.Address { network: if project == "" { "bridge" } else { "${project}_default" }, ip: "172.18.0.${id.byte(0) - 47}" }] }
+        mounts: match name {
+            "shop-web-1" => [hemodock.docker.Mount { kind: .Folder, from: "/Users/you/shop/web", to: "/app", can_write: false }, volume("shop_uploads", "/app/uploads")],
+            "shop-db-1" => [volume("shop_data", "/var/lib/postgresql/data")],
+            _ => [],
+        }
     }
 }
 
@@ -18,14 +28,25 @@ pub fn demo_model() -> Model {
         made_up("4", "shop-mail-1", "mailhog/mailhog", .Running, "Up 3 days (unhealthy)", "shop", [8025]),
         made_up("5", "cache", "redis:8", .Paused, "Up 2 hours (Paused)", "", [6379]),
         made_up("6", "old-experiment", "python:3.13", .Exited, "Exited (0) 2 months ago", "", []),
+        made_up("7", "shop-setup-1", "shop/api:2.4", .Exited, "Exited (0) 3 days ago", "shop", []),
+        made_up("8", "blog-web-1", "ghost:5", .Exited, "Exited (0) 3 weeks ago", "blog", []),
+        made_up("9", "blog-db-1", "mysql:9", .Exited, "Exited (0) 3 weeks ago", "blog", []),
     ]))
-    m.hear(News.Uses([
-        Use { id: "1", cpu: .Some(2.4), memory: 84_000_000 },
-        Use { id: "2", cpu: .Some(17.0), memory: 212_000_000 },
-        Use { id: "3", cpu: .Some(0.6), memory: 1_430_000_000 },
-        Use { id: "4", cpu: .Some(0.0), memory: 21_000_000 },
-        Use { id: "5", cpu: .Some(0.0), memory: 9_000_000 },
-    ]))
+    // Five minutes of ups and downs, which end at the numbers in the list.
+    for i: u64 in 0..DEMO_MOMENTS {
+        let left = DEMO_MOMENTS - 1 - i
+        let (wave, spike) = ((left * 7 % 11 + left * 3 % 5).to_f64() / 14.0, if left % 41 > 36 { 1.0f64 } else { 0.0 })
+        m.hear(News.Uses {
+            at_ns: (i + 1) * 2_100_000_000
+            all: [
+                Use { id: "1", cpu: .Some(2.4 + wave * 3.0 + spike * 14.0), memory: 84_000_000 - left * 90_000 + (wave * 5_000_000.0).to_u64() },
+                Use { id: "2", cpu: .Some(17.0 + wave * 9.0 + spike * 30.0), memory: 212_000_000 + (wave * 12_000_000.0).to_u64() },
+                Use { id: "3", cpu: .Some(0.6 + wave + spike * 4.0), memory: 1_430_000_000 - left * 400_000 },
+                Use { id: "4", cpu: .Some(0.0), memory: 21_000_000 },
+                Use { id: "5", cpu: .Some(0.0), memory: 9_000_000 },
+            ]
+        })
+    }
     if m.take_job() is .Some(job) { demo_log(mut m, job) }
     m
 }
@@ -34,7 +55,7 @@ pub fn demo_model() -> Model {
 pub fn demo_run(mut m: Model, errand: Errand) {
     if errand is .Stop { m.power.now = .None }
     if errand is .Start | .Restart { m.hear(News.Engine(hemodock.docker.Engine { version: "0.1.0", state: "on", running: 5 })) }
-    m.hear(News.Ran { errand, why: if errand is .MakeContext { "This one is made up, so nothing was added." } else { "" }, is_old: false })
+    m.hear(News.Ran { errand, why: match errand { .MakeContext => "This one is made up, so nothing was added.", _ => "" }, is_old: false })
 }
 
 /// Does it to a made-up container, at once.

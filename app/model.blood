@@ -11,8 +11,10 @@ pub enum News {
     Lines { job: u64, lines: Vec<hemodock.docker.Line> }
     /// That log ended. `why` is empty when nothing went wrong.
     LogEnded { job: u64, why: str }
-    /// What the containers use now.
-    Uses(Vec<Use>)
+    /// What the containers use at the moment `at_ns`.
+    Uses { at_ns: u64, all: Vec<Use> }
+    /// The browser didn't open for container `id`.
+    NotOpened { id: str, why: str }
     /// Something that was asked for is done, or not. `why` is empty when nothing went wrong.
     Done { id: str, why: str }
     /// What's on the disk.
@@ -55,6 +57,25 @@ pub struct Order {
     action: hemodock.docker.Action
 }
 
+/// Docker didn't do what was asked for.
+@derive(std.Eq, std.Show)
+pub struct Refusal {
+    id: str
+    why: str
+}
+
+/// What the right side shows about a container.
+@derive(Copy, std.Eq, std.Show)
+pub enum Tab { Info, Stats, Logs }
+
+/// Something to open in the browser.
+@derive(std.Eq, std.Show)
+pub struct Link {
+    /// The container it's from.
+    id: str
+    url: str
+}
+
 /// A log to follow.
 @derive(std.Eq, std.Show)
 pub struct Job {
@@ -67,6 +88,9 @@ pub enum Msg {
     News
     Resize { width: f32, height: f32 }
     Pick { id: str }
+    ShowTab { tab: Tab }
+    /// Opens port `outside` of a container in the browser.
+    OpenPort { id: str, outside: u16 }
     /// The container `by` places further in the list.
     Step { by: i64 }
     Search { query: str }
@@ -79,10 +103,16 @@ pub enum Msg {
     Open { line: u64 }
     /// Does it at once, except that deleting asks first.
     Do { id: str, action: hemodock.docker.Action }
+    /// Stops all containers of a project, or starts them.
+    DoAll { project: str }
+    /// Asks before deleting all containers of a project.
+    DeleteAll { project: str }
     /// The answers to that question.
-    Delete { id: str }
+    Delete { ids: Vec<str> }
     Keep
-    ShowDisk
+    /// Shows the containers of a project, or folds them away.
+    Fold { project: str }
+    ShowDisk { kind: hemodock.docker.Kind }
     /// Adds up the disk again.
     LookAgain
     Toggle { thing: u64 }
@@ -93,10 +123,14 @@ pub enum Msg {
     /// Yes, it can.
     CleanNow
     ShowEngine
+    /// Leaves the other pages, for the containers or the steps to a first one.
+    ShowContainers
     Choose { choice: Choice }
     /// Does it at once.
     Run { errand: Errand }
     ToggleStaysOn
+    /// Makes the menu small, or as wide as it was.
+    ToggleMenu
 }
 
 pub struct Model {
@@ -105,8 +139,11 @@ pub struct Model {
     has_looked: bool = false
     /// Why the containers can't be read, or empty.
     trouble: str = ""
-    /// The container whose log is shown, or empty.
+    /// The container that is shown, or empty.
     picked: str = ""
+    tab: Tab = .Info
+    /// The next thing to open in the browser, until someone takes it.
+    link: Option<Link> = .None
     log: Log = Log {}
     /// The number of the job that reads it.
     job: u64 = 0
@@ -114,25 +151,32 @@ pub struct Model {
     log_trouble: str = ""
     /// The line shown in full.
     open: Option<hemodock.docker.Line> = .None
-    width: f32 = 1100.0
+    width: f32 = 1200.0
     height: f32 = 700.0
     /// The next log to follow, until someone takes it.
     todo: Option<Job> = .None
     uses: Vec<Use> = []
+    /// What they used in the last minutes, and when that was last looked at.
+    pasts: Vec<Past> = []
+    now_ns: u64 = 0
     /// What's being done right now, at most one thing per container.
     doing: Vec<Order> = []
-    /// The next thing to do, until someone takes it.
-    order: Option<Order> = .None
-    /// The container that the window asks about before deleting it, or empty.
-    asks_about: str = ""
-    /// What went wrong with the last thing done to the picked container, or empty.
-    refusal: str = ""
-    /// The disk page is in view, instead of a container.
+    /// The next things to do, until someone takes them.
+    orders: Vec<Order> = []
+    /// The containers that the window asks about before deleting them.
+    asks_about: Vec<str> = []
+    /// What went wrong with the last thing done to a container.
+    refusals: Vec<Refusal> = []
+    /// The projects that someone folded or opened.
+    folds: Vec<Fold> = []
+    /// Images, volumes or the build cache are in view, instead of a container.
     is_on_disk: bool = false
     page: Page = Page {}
     /// The next work on the disk, until someone takes it.
     chore: Option<Chore> = .None
     power: Power = Power {}
+    /// Someone made the menu small, so that it only shows its icons.
+    has_small_menu: bool = false
     /// The page about the engine is in view.
     is_on_engine: bool = false
     /// Work on the engine, until someone takes it.
@@ -144,14 +188,44 @@ pub struct Model {
 /// Heights in points, which the window and the scrolling have to agree on.
 pub const HEAD: f32 = 124.0
 /// The top and the bottom of the disk page.
-pub const DISK_HEAD: f32 = 132.0
+pub const DISK_HEAD: f32 = 84.0
 pub const DISK_FOOT: f32 = 48.0
 pub const FOOT: f32 = 30.0
 pub const DETAIL: f32 = 150.0
-pub const SIDE: f32 = 300.0
+/// The menu at the left, and the list of containers next to it.
+pub const MENU: f32 = 196.0
+pub const LIST: f32 = 320.0
+/// The menu when it only shows its icons, and the list in a narrow window.
+pub const SLIM_MENU: f32 = 78.0
+pub const SLIM_LIST: f32 = 260.0
 
 /// The picked container, when it's still there.
 pub fn Model.container(m: Model) -> Option<hemodock.docker.Container> { m.containers.find { c => c.id == m.picked } }
+
+/// The window is narrow.
+pub fn Model.is_slim(m: Model) -> bool { m.width < 1000.0 }
+
+/// The menu only shows its icons. In a narrow window it always does.
+pub fn Model.is_menu_small(m: Model) -> bool { m.has_small_menu || m.is_slim() }
+
+/// What to save. `there` is what's saved now: which Docker to show stays as it is when this window has no say in that.
+pub fn Model.settings(m: Model, there: Settings) -> Settings {
+    let from = if m.power.room is .Free { m.power.settings() } else { there.clone() }
+    Settings { engine: from.engine.clone(), stays_on: from.stays_on, has_small_menu: .Some(m.has_small_menu) }
+}
+
+/// The list of containers is in view.
+pub fn Model.shows_list(m: Model) -> bool { !m.is_on_disk && !m.shows_engine() && m.containers.len() > 0 }
+
+/// How much room there is next to the menu and the list.
+pub fn Model.main_width(m: Model) -> f32 {
+    let menu = if m.is_menu_small() { SLIM_MENU } else { MENU }
+    let list = if !m.shows_list() { 0.0 } else if m.is_slim() { SLIM_LIST } else { LIST }
+    std.num.max(0.0, m.width - menu - list)
+}
+
+/// What went wrong with the last thing done to container `id`, or empty.
+pub fn Model.refusal_of(m: Model, id: str) -> str { if m.refusals.find({ r => r.id == id }) is .Some(r) { r.why.clone() } else { "" } }
 
 pub fn Model.take_job(mut m: Model) -> Option<Job> {
     let job = m.todo.clone()
@@ -159,10 +233,17 @@ pub fn Model.take_job(mut m: Model) -> Option<Job> {
     job
 }
 
+pub fn Model.take_link(mut m: Model) -> Option<Link> {
+    let link = m.link.clone()
+    m.link = .None
+    link
+}
+
 pub fn Model.take_order(mut m: Model) -> Option<Order> {
-    let order = m.order.clone()
-    m.order = .None
-    order
+    if m.orders.len() == 0 { return .None }
+    let order = m.orders[0].clone()
+    m.orders.drop_front(1)
+    .Some(move order)
 }
 
 pub fn Model.take_chore(mut m: Model) -> Option<Chore> {
@@ -177,12 +258,19 @@ pub fn Model.take_errand(mut m: Model) -> Option<Errand> {
     errand
 }
 
-/// Whether the page about the engine shows. It also does when there's no Docker and nobody chose one yet.
-pub fn Model.shows_engine(m: Model) -> bool { m.is_on_engine || m.power.room is .Free && !m.power.is_chosen && m.trouble != "" && !m.is_on_disk }
+/// There's no Docker, and nobody chose one yet.
+pub fn Model.has_to_choose(m: Model) -> bool { m.power.room is .Free && !m.power.is_chosen && m.trouble != "" }
+
+/// Whether the page about the engine shows. It also does when someone has to choose.
+pub fn Model.shows_engine(m: Model) -> bool { m.is_on_engine || m.has_to_choose() && !m.is_on_disk }
+
+/// Docker answers, but has no containers at all.
+pub fn Model.is_empty(m: Model) -> bool { m.has_looked && m.trouble == "" && m.containers.len() == 0 }
 
 /// Begins `errand`, unless there's another one.
 pub fn Model.begin(mut m: Model, errand: Errand) {
-    if m.power.doing is .Some(_) || !(m.power.choice is .Ours) { return }
+    // Copying is all that can be done about another Docker.
+    if m.power.doing is .Some(_) || !(m.power.choice is .Ours || errand is .Copy { .. }) { return }
     m.power.trouble = ""
     m.power.doing = .Some(errand)
     if errand is .Start | .Restart { m.power.is_wanted = true }
@@ -220,9 +308,15 @@ pub fn Model.actions(m: Model, id: str) -> Vec<hemodock.docker.Action> {
 priv fn Model.do_(mut m: Model, id: str, action: hemodock.docker.Action) {
     // The container may have changed since the button was drawn.
     if !m.actions(id).contains(action) { return }
-    m.refusal = ""
+    m.refusals.retain { r => r.id != id }
     m.doing.push(Order { id: id.clone(), action })
-    m.order = .Some(Order { id: id.clone(), action })
+    m.orders.push(Order { id: id.clone(), action })
+}
+
+/// Remembers what went wrong with container `id`, or that nothing did when `why` is empty.
+priv fn Model.refuse(mut m: Model, id: str, why: str) {
+    m.refusals.retain { r => r.id != id }
+    if why != "" { m.refusals.push(Refusal { id: id.clone(), why: why.clone() }) }
 }
 
 priv fn Model.fit(mut m: Model) { m.log.resize(m.height - HEAD - FOOT - if m.open is .Some(_) { DETAIL } else { 0.0 }) }
@@ -239,8 +333,7 @@ priv fn Model.pick(mut m: Model, id: str) {
     let query = m.log.query.clone()
     m.picked = id.clone()
     m.open = .None
-    m.asks_about = ""
-    m.refusal = ""
+    m.asks_about = []
     m.log = Log {}
     m.log.search(query)
     m.fit()
@@ -253,7 +346,8 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.has_looked = true
             m.trouble = ""
             m.containers = all.clone()
-            if !m.actions(m.asks_about).contains(.Delete) { m.asks_about = "" }
+            for id in m.asks_about.clone() { if !m.actions(id).contains(.Delete) { m.asks_about = [] } }
+            m.refusals.retain { r => all.find({ c => c.id == r.id }) is .Some(_) }
             if m.picked == "" && all.len() > 0 { m.pick(all[0].id) }
             // It was stopped, or Docker was, and now it's back.
             if m.has_ended && m.container() is .Some(c) && c.state is .Running | .Paused {
@@ -270,10 +364,14 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.has_ended = true
             m.log_trouble = why.clone()
         },
-        .Uses(all) => m.uses = all.clone(),
+        .Uses { at_ns, all } => {
+            m.uses = all.clone()
+            m.remember(at_ns, all)
+        },
+        .NotOpened { id, why } => m.refuse(id, why),
         .Done { id, why } => {
             m.doing.retain { o => o.id != id }
-            if id == m.picked { m.refusal = why.clone() }
+            m.refuse(id, why)
         },
         .OnDisk(disk) => m.page.show(disk),
         .NoDisk { why } => {
@@ -291,9 +389,19 @@ pub fn Model.hear(mut m: Model, news: News) {
         .NoEngine => if m.power.miss() { m.begin(.Start) },
         .Ran { errand, why, is_old } => {
             m.power.doing = .None
-            if errand is .MakeContext { m.power.context = why.clone() } else {
-                m.power.trouble = why.clone()
-                m.power.is_old = is_old
+            match errand {
+                .MakeContext => {
+                    m.power.context = why.clone()
+                    m.power.has_context = why == READY
+                },
+                .Copy { what } => {
+                    m.power.copied = if why == "" { .Some(what) } else { .None }
+                    m.power.trouble = why.clone()
+                },
+                _ => {
+                    m.power.trouble = why.clone()
+                    m.power.is_old = is_old
+                },
             }
         },
     }
@@ -301,7 +409,9 @@ pub fn Model.hear(mut m: Model, news: News) {
 
 pub fn Model.change(mut m: Model, msg: Msg) {
     match msg {
-        .News | .FindKey => (),
+        .News => (),
+        // Only a log can be searched.
+        .FindKey => m.tab = .Logs,
         .Resize { width, height } => {
             m.width = width
             m.height = height
@@ -312,10 +422,18 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.is_on_engine = false
             m.pick(id)
         },
-        .ShowDisk => {
+        .ShowTab { tab } => m.tab = tab,
+        .OpenPort { id, outside } => {
+            let .Some(c) = m.containers.find { c => c.id == id } else { return }
+            let .Some(p) = c.ports.find { p => p.outside == outside && is_web(p) } else { return }
+            m.refuse(id, "")
+            m.link = .Some(Link { id: id.clone(), url: url(p) })
+        },
+        .ShowDisk { kind } => {
             m.is_on_disk = true
             m.is_on_engine = false
-            m.asks_about = ""
+            m.asks_about = []
+            m.page.turn_to(kind)
             if !m.page.has_looked { m.look() }
         },
         .LookAgain => m.look(),
@@ -334,45 +452,64 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.page.is_asking = false
         },
         .Step { by } => {
-            if m.containers.len() == 0 { return }
-            let at = (m.containers.find_index { c => c.id == m.picked } ?? 0).to_i64() + by
-            let last = m.containers.len().to_i64() - 1
+            let .Some(id) = m.beside(by) else { return }
             m.is_on_disk = false
             m.is_on_engine = false
-            m.pick(m.containers[std.num.max(0i64, std.num.min(at, last)).to_u64()].id.clone())
+            m.pick(id)
         },
         .ShowEngine => {
             m.is_on_engine = true
             m.is_on_disk = false
-            m.asks_about = ""
+            m.asks_about = []
+        },
+        .ShowContainers => {
+            m.is_on_disk = false
+            m.is_on_engine = false
         },
         .Choose { choice } => if m.power.room is .Free {
+            // Whoever had to choose goes on to the containers. Whoever came to change it stays.
+            if m.has_to_choose() { m.is_on_engine = false }
             m.is_leaving = choice != m.power.choice
             m.power.choice = choice
             m.power.is_chosen = true
         },
         .Run { errand } => m.begin(errand),
+        // A narrow window has no room for the wide one.
+        .ToggleMenu => if !m.is_slim() { m.has_small_menu = !m.has_small_menu },
         .ToggleStaysOn => m.power.stays_on = !m.power.stays_on,
         .Search { query } => m.log.search(query),
         .Do { id, action } => if action is .Delete {
-            if m.actions(id).contains(.Delete) { m.asks_about = id.clone() }
+            if m.actions(id).contains(.Delete) { m.asks_about = [id.clone()] }
         } else {
             m.do_(id, action)
         },
-        .Delete { id } => {
-            // Only what the question was about.
-            if id != "" && id == m.asks_about { m.do_(id, .Delete) }
-            m.asks_about = ""
+        .DoAll { project } => {
+            let .Some(g) = m.project(project) else { return }
+            // It stays open while someone watches it stop.
+            m.keep_fold(project, m.is_open(g))
+            if m.group_action(g) is .Some((does, ids)) { for id in ids { m.do_(id, does) } }
         },
+        .DeleteAll { project } => {
+            let .Some(g) = m.project(project) else { return }
+            if m.can_delete(g) { m.asks_about = m.can(g, .Delete) }
+        },
+        .Delete { ids } => {
+            // Only what the question was about.
+            if ids == m.asks_about { for id in ids { m.do_(id, .Delete) } }
+            m.asks_about = []
+        },
+        .Fold { project } => m.fold(project),
         .Keep => {
-            m.asks_about = ""
+            m.asks_about = []
             m.page.is_asking = false
         },
-        .EscapeKey => if m.asks_about != "" || m.page.is_asking {
-            m.asks_about = ""
+        .EscapeKey => if m.asks_about.len() > 0 || m.page.is_asking {
+            m.asks_about = []
             m.page.is_asking = false
         } else if m.is_on_disk {
             m.page.pick_nothing()
+        } else if !(m.tab is .Logs) {
+            ()
         } else if m.open is .Some(_) {
             m.open = .None
             m.fit()
@@ -380,8 +517,8 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.log.search("")
         },
         .Scroll { dy } => if m.is_on_disk { m.page.scroll(dy, m.disk_height()) } else { m.log.scroll(dy) },
-        .Page { by } => if m.is_on_disk { m.page.scroll(by * m.disk_height(), m.disk_height()) } else { m.log.scroll(by * std.num.max(ROW, m.log.height - ROW)) },
-        .ToEnd => if m.is_on_disk { m.page.scroll(1.0e9, m.disk_height()) } else { m.log.to_end() },
+        .Page { by } => if m.is_on_disk { m.page.scroll(by * m.disk_height(), m.disk_height()) } else if m.tab is .Logs { m.log.scroll(by * std.num.max(ROW, m.log.height - ROW)) },
+        .ToEnd => if m.is_on_disk { m.page.scroll(1.0e9, m.disk_height()) } else if m.tab is .Logs { m.log.to_end() },
         .Open { line } => {
             let clicked = (try m.log.lines.get(line)).ok()
             m.open = if clicked == m.open { .None } else { clicked }

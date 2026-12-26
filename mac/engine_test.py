@@ -88,8 +88,12 @@ def main():
     out = subprocess.run(["xattr", DATA / "run/disk.img"], capture_output=True, text=True).stdout
     assert "com_apple_backup_excludeItem" in out, "Time Machine would copy the disk"
     ask("POST", "/images/create?fromSrc=-&repo=toy&tag=1", (CODE / "cache/minirootfs.tar.gz").read_bytes(), "application/x-tar")
-    ask("POST", "/containers/create?name=web", {"Image": "toy:1", "StopTimeout": 3, "Cmd": ["sh", "-c", "trap 'echo bye; exit 0' TERM; while true; do echo hi | nc -l -p 80; done"], "ExposedPorts": {"80/tcp": {}}, "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "18310"}]}}})
+    ask("POST", "/containers/create?name=web", {"Image": "toy:1", "StopTimeout": 3, "Cmd": ["sh", "-c", "trap 'echo bye; exit 0' TERM; while true; do echo hi | nc -l -p 80; done"], "ExposedPorts": {"80/tcp": {}}, "HostConfig": {"Binds": ["site:/data"], "PortBindings": {"80/tcp": [{"HostPort": "18310"}]}}})
     ask("POST", "/containers/web/start"); until(lambda: page() == b"hi\n")
+    # The Info tab reads all of it from the list.
+    (c,) = json.loads(ask("GET", "/containers/json")); (net,) = c["NetworkSettings"]["Networks"].values(); (m,) = c["Mounts"]
+    assert net["IPAddress"].count(".") == 3 and (m["Type"], m["Name"], m["Destination"], m["RW"]) == ("volume", "site", "/data", True), c
+    assert {(q["PrivatePort"], q["PublicPort"], q["Type"]) for q in c["Ports"]} == {(80, 18310, "tcp")}, c
 
     p.send_signal(signal.SIGKILL); p.wait(); time.sleep(1)
     assert engines() == [one] and runs("web"), "the engine went with the window"

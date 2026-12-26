@@ -45,7 +45,9 @@ priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.
 
 priv fn area() -> ui.Id { ui.Id.root().child("all").child("window").child("main") }
 
-priv fn entry(id: str) -> ui.Id { ui.Id.root().child("all").child("window").child("side").child("list").child(id) }
+priv fn entry(id: str) -> ui.Id { ui.Id.root().child("all").child("window").child("list").child("rows").child(id) }
+
+priv fn on_menu(key: str) -> ui.Id { ui.Id.root().child("all").child("window").child("menu").child(key) }
 
 priv fn lines(n: u64) -> Vec<hemodock.docker.Line> {
     [hemodock.docker.Line { at: "2026-12-24T09:00:00.00${1_000_000 + i}Z", text: "line ${i}", is_error: i % 2 == 1 } for i in 0..n]
@@ -53,6 +55,7 @@ priv fn lines(n: u64) -> Vec<hemodock.docker.Line> {
 
 priv fn some() -> hemodock.Model {
     let m = hemodock.demo_model()
+    m.tab = .Logs
     m.log = hemodock.Log {}
     m.hear(hemodock.News.Lines { job: m.job, lines: lines(1000) })
     m
@@ -60,7 +63,7 @@ priv fn some() -> hemodock.Model {
 
 test "the window shows the containers, the picked one and its newest lines" {
     let s = open(some())
-    for words in ["Hemodock", "5 running, 1 stopped", "shop-web-1", "shop-mail-1", "old-experiment", "Stopped", "localhost:8080", "Up 3 days", "line 999", "1,000 lines   Live"] { assert s.says(words) }
+    for words in ["Hemodock", "5 running, 4 stopped", "shop-web-1", "shop-mail-1", "old-experiment", "Stopped", "localhost:8080", "Up 3 days", "line 999", "1,000 lines   Live"] { assert s.says(words) }
     assert !s.says("line 100") && !s.says("Go to the newest line")
 }
 
@@ -125,11 +128,14 @@ test "without Docker, it says what to do" {
     assert open(m).says("Looking for Docker…")
     m.hear(hemodock.News.NoContainers { why: hemodock.docker.explain(.NotRunning) })
     let s = open(m)
-    assert s.says("No Docker") && s.says("Start OrbStack, Docker Desktop or Colima.") && s.says("Can't reach Docker")
+    assert s.says("No Docker") && s.says("Start OrbStack, Docker Desktop or Colima.")
+    let m = some()
+    m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
+    assert open(m).says("Can't reach Docker")
 }
 
 test "a very small window doesn't break anything" {
-    for (width, height) in [(1.0f32, 1.0f32), (310.0f32, 100.0f32), (100.0f32, 900.0f32)] {
+    for (width, height) in [(1.0f32, 1.0f32), (310.0f32, 100.0f32), (100.0f32, 900.0f32), (999.0f32, 500.0f32), (1000.0f32, 500.0f32)] {
         let m = some()
         m.change(hemodock.Msg.Resize { width, height })
         assert open(m).m.log.lines.len() == 1000
@@ -156,7 +162,7 @@ priv fn title() -> ui.Id { area().child("head").child("title") }
 
 test "the buttons fit what the container is doing" {
     let s = open(some())
-    assert s.says("Stop") && s.says("Restart") && !s.says("Delete")
+    assert s.says("Stop") && s.says("Restart") && s.scene.rect_of(title().child("Delete…")) is .None
     s.click(title().child("Stop"))
     assert s.m.take_order() is .Some(o) && o.id == "1" && o.action is .Stop
     assert s.says("Stopping…") && s.scene.rect_of(title().child("Stop")) is .None
@@ -201,7 +207,7 @@ test "a container stays after Keep it, Escape, Enter, or a click next to the que
 
 test "what containers use is shown, but not for stopped ones" {
     let s = open(some())
-    assert s.says("17%") && s.says("1.4 GB") && s.says("CPU 2.4%   Memory 84 MB")
+    assert s.says("17%") && s.says("1.4 GB") && s.says("CPU 2.4%, memory 84 MB")
     let m = some()
     let all = m.containers.clone()
     all[0].state = .Exited
@@ -214,36 +220,51 @@ test "what containers use is shown, but not for stopped ones" {
 
 priv fn disk_screen() -> Screen {
     let s = open(some())
-    s.click(ui.Id.root().child("all").child("window").child("side").child("disk"))
+    s.click(on_menu("images"))
     assert s.m.take_chore() is .Some(_) && s.says("Adding it all up…")
     s.m.hear(hemodock.News.OnDisk(hemodock.demo_disk()))
     s.look()
     s
 }
 
-/// The place of thing `i` on the page: the titles come in between.
-priv fn on_page(i: u64) -> ui.Id { area().child("body").child("rows").index(i + if i >= 9 { 3 } else if i >= 7 { 2 } else { 1 }) }
+/// The place of image `i` on its page.
+priv fn on_page(i: u64) -> ui.Id { area().child("body").child("rows").index(i) }
 
-test "picking on the disk page and saying yes deletes just that" {
+test "picking on the page with the images and saying yes deletes just that" {
     let s = disk_screen()
-    for words in ["Images 9.3 GB   Volumes 2.4 GB   Build cache 6.1 GB", "python:3.12", "frees 420 MB of 980 MB", "in use   440 MB", "17.8 GB"] { assert s.says(words) }
-    assert !s.says("Delete…")
+    for words in ["9.3 GB   7 images   5 not in use", "python:3.12", "frees 420 MB of 980 MB", "in use   440 MB", "Images, 9.3 GB", "Volumes, 2.4 GB"] { assert s.says(words) }
+    assert !s.says("Delete…") && !s.says("old-shop_data")
     s.click(on_page(1))
-    s.click(on_page(7))
+    s.click(on_page(3))
     // This one's in use.
-    s.click(on_page(8))
-    assert s.says("2 things picked, which frees at least 1.7 GB")
+    s.click(on_page(5))
+    assert s.says("2 things picked, which frees at least 800 MB")
     s.click(area().child("foot").child("clean"))
-    assert s.says("Delete 2 things?") && s.says("old-shop_data. Volumes often hold databases") && s.m.take_chore() is .None
+    assert s.says("Delete 2 things?") && s.says("2 images. You only get them back") && s.m.take_chore() is .None
     s.click(ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers").child("delete"))
-    assert s.m.take_chore() is .Some(.Clean { things: all, .. }) && all.len() == 2 && all[0].name == "shop/web:2.3" && all[1].name == "old-shop_data"
+    assert s.m.take_chore() is .Some(.Clean { things: all, .. }) && all.len() == 2 && all[0].name == "shop/web:2.3" && all[1].name == "web (unnamed, 91c0d3f5a6e8)"
     assert s.says("Deleting… 0 of 2") && !s.says("Pick all")
+}
+
+test "volumes and the build cache have pages of their own" {
+    let s = disk_screen()
+    s.click(on_page(1))
+    s.click(on_menu("volumes"))
+    assert s.says("2.4 GB   2 volumes   1 not in use") && s.says("old-shop_data") && !s.says("python:3.12") && !s.says("Pick all unused") && !s.says("Pick nothing")
+    s.click(on_page(0))
+    s.click(area().child("foot").child("clean"))
+    assert s.says("Delete 1 thing?") && s.says("old-shop_data. Volumes often hold databases") && !s.says("1 image")
+    s.do_(.Key { key: .Escape })
+    s.click(on_menu("cache"))
+    assert s.says("frees 4.7 GB of 6.1 GB") && !s.says("old-shop_data") && s.m.take_chore() is .None
+    s.click(on_menu("containers"))
+    assert s.says("shop-web-1") && !s.says("frees 4.7 GB")
 }
 
 test "keeping what was picked deletes nothing" {
     for way in 0u64..3 {
         let s = disk_screen()
-        s.click(area().child("head").child("picks").child("unused"))
+        s.click(area().child("head").child("title").child("unused"))
         s.click(area().child("foot").child("clean"))
         assert s.says("Delete 5 things?")
         match way {
@@ -255,16 +276,19 @@ test "keeping what was picked deletes nothing" {
     }
 }
 
-priv fn engine_row() -> ui.Id { ui.Id.root().child("all").child("window").child("side").child("engine") }
+priv fn engine_row() -> ui.Id { on_menu("engine") }
 
 test "without any Docker, the window asks which one to use" {
     let m = hemodock.Model { power: hemodock.power(hemodock.Settings {}, .Free) }
     assert !open(m).says("Which Docker")
     m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
     let s = open(m)
-    assert s.says("Which Docker do you want to use?") && s.says("Hemodock's engine, not chosen") && !s.says("Start it")
+    assert s.says("Which Docker do you want to use?") && s.says("Hemodock's engine, not chosen") && !s.says("Start engine")
+    assert s.says("not chosen, recommended") && s.says("Another Docker, not chosen") && s.says("Engine, choose one")
+    // Also after a click on the page that's open already.
+    s.click(engine_row())
     s.click(area().child("engine").child("ours"))
-    assert s.m.is_leaving && s.m.power.choice is .Ours
+    assert s.m.is_leaving && s.m.power.choice is .Ours && !s.m.is_on_engine
     // A Hemodock without an engine says what it always said.
     let m = hemodock.Model {}
     m.hear(hemodock.News.NoContainers { why: "Docker isn't running." })
@@ -280,11 +304,11 @@ test "the engine page switches it off and on, and says what comes of that" {
     m.power = hemodock.power(hemodock.Settings { engine: "ours" }, .Free)
     m.hear(hemodock.News.Engine(hemodock.docker.Engine { version: "1", state: "on", running: 5 }))
     let s = open(m)
-    assert s.says("Hemodock's, on") && !s.says("On, with 5 containers")
+    assert s.says("Engine, on") && !s.says("On, with 5 containers")
     s.click(engine_row())
-    assert s.says("On, with 5 containers") && s.says("Stop it, with its 5 containers") && s.says("Hemodock's engine, chosen")
+    assert s.says("On, with 5 containers") && s.says("Stop engine and 5 containers") && s.says("Hemodock's engine, chosen")
     s.click(area().child("engine").child("state").child("stop"))
-    assert s.m.take_errand() == .Some(hemodock.Errand.Stop) && s.says("Stopping…") && !s.says("Stop it")
+    assert s.m.take_errand() == .Some(hemodock.Errand.Stop) && s.says("Stopping…") && !s.says("Stop engine")
     s.m.hear(hemodock.News.Ran { errand: .Stop, why: "", is_old: false })
     s.m.hear(hemodock.News.NoEngine)
     s.look()
@@ -293,8 +317,8 @@ test "the engine page switches it off and on, and says what comes of that" {
     s.click(area().child("engine").child("stays").child("change"))
     assert !s.m.power.stays_on && s.says("its engine stops, and all containers with it")
     // Another page is one click away.
-    s.click(entry("2"))
-    assert !s.says("When Hemodock closes") && s.m.picked == "2"
+    s.click(on_menu("containers"))
+    assert !s.says("When Hemodock closes") && s.says("line 999")
 }
 
 test "an engine from before an update is only restarted when its owner says so" {
@@ -304,7 +328,7 @@ test "an engine from before an update is only restarted when its owner says so" 
     m.hear(hemodock.News.Ran { errand: .Start, why: "", is_old: true })
     m.hear(hemodock.News.Engine(hemodock.docker.Engine { version: "0", state: "on", running: 1 }))
     let s = open(m)
-    assert s.m.take_errand() is .None && s.says("still runs the version before") && s.says("Restart it, with its 1 container")
+    assert s.m.take_errand() is .None && s.says("still runs the version before") && s.says("Restart engine and 1 container")
     s.click(area().child("engine").child("old").child("restart"))
     assert s.m.take_errand() == .Some(hemodock.Errand.Restart)
     s.m.hear(hemodock.News.Ran { errand: .Restart, why: "", is_old: false })
@@ -317,5 +341,254 @@ test "with DOCKER_HOST there's nothing to choose" {
     m.power = hemodock.power(hemodock.Settings { engine: "ours" }, .Fixed)
     m.is_on_engine = true
     let s = open(m)
-    assert s.says("DOCKER_HOST says which") && !s.says("The Docker you have")
+    assert s.says("DOCKER_HOST says which") && !s.says("Another Docker")
+}
+
+test "without containers, it shows the steps to a first one, and each step goes when it's done" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "ours" }, .Free) }
+    m.power.has_command = false
+    m.hear(hemodock.News.Containers([]))
+    let s = open(m)
+    for words in ["No containers yet", "brew install docker", "Let the docker command find", "docker --context hemodock run -d -p 8080:80 nginx"] { assert s.says(words) }
+    // There's a way back from the other pages.
+    s.click(engine_row())
+    assert !s.says("No containers yet")
+    s.click(on_menu("containers"))
+    assert s.says("No containers yet")
+    let steps = area().child("first").child("steps")
+    s.click(steps.index(1).child("step").child("line").child("do"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.MakeContext)
+    s.m.hear(hemodock.News.Ran { errand: .MakeContext, why: hemodock.READY, is_old: false })
+    s.look()
+    assert !s.says("Let the docker command find")
+    s.click(steps.index(1).child("step").child("line").child("do"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Copy { what: .RunOurs }) && !s.says("Copied")
+    s.m.hear(hemodock.News.Ran { errand: .Copy { what: .RunOurs }, why: "", is_old: false })
+    s.look()
+    assert s.says("Copied")
+    // The first container takes their place.
+    s.m.hear(hemodock.News.Containers(some().containers))
+    s.look()
+    assert !s.says("No containers yet") && s.says("shop-web-1")
+}
+
+test "another Docker without containers gets the plain command, and nothing about the engine" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "yours" }, .Free) }
+    m.hear(hemodock.News.Containers([]))
+    let s = open(m)
+    assert s.says("docker run -d -p 8080:80 nginx") && !s.says("--context") && !s.says("brew")
+    s.click(area().child("first").child("steps").index(0).child("step").child("line").child("do"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Copy { what: .RunYours })
+}
+
+test "the Mac's own buttons have the top left to themselves" {
+    let s = open(some())
+    let r = s.scene.rect_of(ui.Id.root().child("all").child("window").child("menu").child("brand")) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.y >= 30.0
+}
+
+test "a click of a screen reader does what a click does" {
+    let s = open(some())
+    s.do_(.Activate { id: entry("3") })
+    assert s.m.picked == "3"
+    // Nothing inside a row takes the click instead, except for its button.
+    let inside = s.scene.a11y.curr.nodes.count { n => n.parent == entry("3") }
+    assert inside == 1
+    s.do_(.Activate { id: entry("4").child("Stop") })
+    assert s.m.picked == "3" && s.m.take_order() is .Some(o) && o.id == "4" && o.action is .Stop
+}
+
+priv fn project(name: str) -> ui.Id { entry("project ${name}") }
+
+test "a project folds away and opens again, and one that's stopped starts folded" {
+    let s = open(some())
+    assert s.says("shop, project, 4 of 5 running, open") && s.says("blog, project, 2 stopped, folded")
+    assert s.scene.rect_of(entry("7")) is .Some(_) && s.scene.rect_of(entry("8")) is .None
+    s.click(project("blog"))
+    assert s.says("blog, project, 2 stopped, open") && s.scene.rect_of(entry("8")) is .Some(_)
+    s.click(project("shop"))
+    assert s.scene.rect_of(entry("1")) is .None && s.scene.rect_of(entry("5")) is .Some(_)
+    // Its log stays, and it stays folded when there's news.
+    assert s.m.picked == "1" && s.says("line 999")
+    s.m.hear(hemodock.News.Containers(some().containers))
+    s.look()
+    assert s.scene.rect_of(entry("1")) is .None
+    s.click(project("shop"))
+    assert s.scene.rect_of(entry("1")) is .Some(_)
+}
+
+test "the buttons of a project do it to all of its containers" {
+    let s = open(some())
+    s.click(project("shop").child("do"))
+    let stopped: Vec<str> = []
+    while s.m.take_order() is .Some(o) {
+        assert o.action is .Stop
+        stopped.push(o.id.clone())
+    }
+    stopped.sort()
+    assert stopped == ["1", "2", "3", "4"] && s.says("Working…") && s.scene.rect_of(project("shop").child("do")) is .None
+    // The click didn't fold it.
+    assert s.scene.rect_of(entry("1")) is .Some(_) && s.scene.rect_of(project("shop").child("delete")) is .None
+    s.click(project("blog").child("do"))
+    assert s.m.take_order() is .Some(o) && o.id == "9" && o.action is .Start && s.m.take_order() is .Some(p) && p.id == "8"
+}
+
+test "deleting a project asks first, and says how many go" {
+    let panel = ui.Id.root().child("all").child("question").child("center").child("middle").child("panel").child("answers")
+    let s = open(some())
+    s.click(project("blog").child("delete"))
+    assert s.says("Delete blog, with its 2 containers?") && s.m.take_order() is .None
+    s.click(panel.child("keep"))
+    assert s.m.take_order() is .None && !s.says("Delete blog, with")
+    s.click(project("blog").child("delete"))
+    s.click(panel.child("delete"))
+    assert s.m.take_order() is .Some(o) && o.id == "9" && o.action is .Delete && s.m.take_order() is .Some(p) && p.id == "8" && s.m.take_order() is .None
+}
+
+test "a row's own buttons fit what the container is doing, and a refusal shows there" {
+    let s = open(some())
+    for (id, has, has_not) in [("1", "Stop", "Delete…"), ("5", "Resume", "Stop"), ("6", "Start", "Stop"), ("6", "Delete…", "Restart")] {
+        assert s.scene.rect_of(entry(id).child(has)) is .Some(_) && s.scene.rect_of(entry(id).child(has_not)) is .None
+    }
+    s.click(entry("6").child("Start"))
+    assert s.m.picked == "1" && s.m.take_order() is .Some(o) && o.id == "6" && s.says("Starting…")
+    s.m.hear(hemodock.News.Done { id: "6", why: "Docker says: port is taken (500)" })
+    s.look()
+    assert s.says("old-experiment, Stopped, Docker says: port is taken (500)")
+}
+
+test "a narrow window keeps the menu, with only its icons" {
+    let m = some()
+    m.width = 750.0
+    m.height = 420.0
+    let s = open(m)
+    let r = s.scene.rect_of(on_menu("images")) ?? ui.Rect.zero()
+    assert r.w > 30.0 && r.w < 70.0 && r.y >= 30.0 && s.says("Images")
+    s.click(on_menu("images"))
+    assert s.m.is_on_disk
+}
+
+test "the emblem is next to the name, and on its own in a narrow window" {
+    let brand = on_menu("brand")
+    let s = open(some())
+    let (e, n) = (s.scene.rect_of(brand.child("emblem")) ?? ui.Rect.zero(), s.scene.rect_of(brand.child("name")) ?? ui.Rect.zero())
+    assert e.w == 28.0 && e.y >= 30.0 && n.x > e.x + e.w && s.says("Hemodock")
+    let m = some()
+    m.width = 750.0
+    let s = open(m)
+    let (e, all) = (s.scene.rect_of(brand.child("emblem")) ?? ui.Rect.zero(), s.scene.rect_of(on_menu("images")) ?? ui.Rect.zero())
+    assert s.scene.rect_of(brand.child("name")) is .None && e.y >= 30.0 && e.y + e.h <= all.y
+    // Right in the middle of the menu.
+    assert std.f32.abs(e.x + e.w / 2.0 - all.x - all.w / 2.0) < 1.0
+    // It has the reds of the icon.
+    assert hemodock.red_at(46.0) == 0xff6b7d && hemodock.red_at(172.0) == 0xc9203a
+}
+
+priv fn tool(name: str) -> ui.Id { area().child("head").child("tools").child("tabs").child(name) }
+
+test "the tabs show what a container is, what it uses and its log" {
+    let s = open(hemodock.demo_model())
+    // What it is comes first.
+    for words in ["Address inside Docker", "172.18.0.2", "localhost:8080", "In the container", "/Users/you/shop/web", "read only", "shop_uploads"] { assert s.says(words) }
+    assert !s.says("Search this log") && s.scene.rect_of(area().child("body")) is .None
+    s.click(tool("Stats"))
+    assert s.m.tab is .Stats && s.says("Processor, now 2.4%, peak ") && s.says("Memory, now 84 MB, peak ") && !s.says("shop_uploads")
+    s.click(tool("Logs"))
+    assert s.m.tab is .Logs && s.says("Live") && s.scene.rect_of(area().child("body")) is .Some(_)
+    // The tab stays for the next container.
+    s.click(tool("Stats"))
+    s.click(entry("3"))
+    assert s.m.tab is .Stats && s.says("Memory, now 1.4 GB")
+}
+
+test "searching goes to the log first" {
+    let s = open(hemodock.demo_model())
+    s.do_(.Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+    s.do_(.Commit { text: "cart" })
+    assert s.m.tab is .Logs && s.scene.focused() == hemodock.find_field() && s.m.log.query == "cart"
+}
+
+test "a click on a port or on the link button opens the browser" {
+    let s = open(hemodock.demo_model())
+    let table = ui.Id.root().child("all").child("window").child("main").child("info 1").child("cards").child("ports").child("card")
+    s.click(table.child("row 0").child("link"))
+    assert s.m.take_link() == .Some(hemodock.Link { id: "1", url: "http://localhost:8080" })
+    s.click(entry("2").child("link"))
+    // It opens, and the other container stays in view.
+    assert s.m.take_link() == .Some(hemodock.Link { id: "2", url: "http://localhost:8081" }) && s.m.picked == "1"
+    // A database isn't a website, and nothing answers at one that's stopped.
+    for id in ["3", "6"] { assert s.scene.rect_of(entry(id).child("link")) is .None }
+    s.m.hear(hemodock.News.NotOpened { id: "2", why: "The browser didn't open." })
+    s.look()
+    assert s.says("shop-api-1, Running, The browser didn't open.")
+}
+
+test "a click on a volume goes to the volumes" {
+    let s = open(hemodock.demo_model())
+    s.click(area().child("info 1").child("cards").child("mounts").child("card").child("row 1").child("link"))
+    assert s.m.is_on_disk && s.m.page.kind is .Volume
+}
+
+test "one that's stopped has no graphs, and one that just started is measured" {
+    let m = hemodock.demo_model()
+    m.tab = .Stats
+    m.change(hemodock.Msg.Pick { id: "6" })
+    assert open(m).says("This container isn't running")
+    m.change(hemodock.Msg.Pick { id: "1" })
+    m.pasts = []
+    assert open(m).says("Measuring…")
+}
+
+test "every tab fits a small window" {
+    for tab in [hemodock.Tab.Info, .Stats, .Logs] {
+        let m = hemodock.demo_model()
+        m.tab = tab
+        m.width = 750.0
+        m.height = 420.0
+        let s = open(m)
+        let (first, last) = (s.scene.rect_of(tool("Info")) ?? ui.Rect.zero(), s.scene.rect_of(tool("Logs")) ?? ui.Rect.zero())
+        assert first.w == 58.0 && last.w == 58.0 && last.x + last.w < 750.0
+        if tab is .Logs { assert s.scene.rect_of(hemodock.find_field()) is .Some(r) && r.w > 120.0 && r.x + r.w <= 750.0 }
+        if tab is .Info { assert s.scene.rect_of(area().child("info 1").child("cards")) is .Some(r) && r.x + r.w <= 750.0 }
+    }
+}
+
+test "the tabs still work after scrolling the page under them" {
+    let m = hemodock.demo_model()
+    m.width = 750.0
+    m.height = 420.0
+    let s = open(m)
+    let name = area().child("info 1").child("cards").child("what").child("fact 0")
+    let before = s.scene.rect_of(name) ?? ui.Rect.zero()
+    s.do_(.Wheel { x: before.x + 50.0, y: before.y + 100.0, dy: 60.0 })
+    let after = s.scene.rect_of(name) ?? ui.Rect.zero()
+    assert after.y < before.y - 20.0
+    s.click(tool("Stats"))
+    assert s.m.tab is .Stats
+}
+
+test "the button next to the name makes the menu small and wide again" {
+    let s = open(some())
+    let wide = s.m.main_width()
+    s.click(on_menu("brand").child("smaller"))
+    let icon = s.scene.rect_of(on_menu("images")) ?? ui.Rect.zero()
+    assert s.m.has_small_menu && icon.w < 70.0 && s.m.main_width() == wide + hemodock.MENU - hemodock.SLIM_MENU
+    // Only the menu: the list keeps its width and its links.
+    assert s.scene.rect_of(entry("1").child("link")) is .Some(_) && s.says("Show the whole menu")
+    s.click(on_menu("wider").child("button"))
+    assert !s.m.has_small_menu && s.m.main_width() == wide
+    s.do_(.Key { key: .Char { ch: 115 }, mods: ui.Mods { cmd: true, ctrl: true } })
+    assert s.m.has_small_menu
+}
+
+test "a narrow window has no such button, and remembers what was chosen for a wide one" {
+    let m = some()
+    m.width = 750.0
+    let s = open(m)
+    assert !s.says("Make the menu small") && !s.says("Show the whole menu")
+    s.m.change(hemodock.Msg.ToggleMenu)
+    assert !s.m.has_small_menu
+    s.m.has_small_menu = true
+    s.m.change(hemodock.Msg.Resize { width: 1200.0, height: 700.0 })
+    assert s.m.is_menu_small()
 }

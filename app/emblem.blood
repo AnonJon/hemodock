@@ -1,0 +1,41 @@
+/// Draws the app's emblem: a container that drips. It has the shape and the colours of the icon, which `mac/icon.swift` draws, without the dark
+/// tile around it.
+namespace hemodock
+
+/// The emblem's size in the measures of the icon, where its tile is 200 wide. It starts at `LEFT` and `TOP` there.
+priv const WIDE: f32 = 140.0
+priv const TALL: f32 = 126.0
+priv const LEFT: f32 = 30.0
+priv const TOP: f32 = 46.0
+
+/// The red at `y`: it goes from light at the top to dark where the longest drip ends.
+pub fn red_at(y: f32) -> u32 {
+    let t = std.num.max(0.0f32, std.num.min(1.0f32, (y - TOP) / TALL))
+    between(255.0, 201.0, t) * 0x10000 + between(107.0, 32.0, t) * 0x100 + between(125.0, 58.0, t)
+}
+
+priv fn between(from: f32, to: f32, t: f32) -> u32 { (from + (to - from) * t + 0.5).to_u32() }
+
+/// The emblem, `width` points wide, on a ground of the colour `ground`.
+priv fn emblem(key: str, width: f32, ground: u32, mut v: ui.View<Msg>) {
+    let scale = width / WIDE
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(TALL * scale) }) { mut v =>
+        v.decorative()
+        piece("box", scale, ui.Rect.new(30.0, 46.0, 140.0, 94.0), 12.0, .None, mut v)
+        // Four drips, and the room between them, which is round at the top.
+        for (name, x, end) in [("drip1", 30.0f32, 160.0f32), ("drip2", 70.0, 144.0), ("drip3", 110.0, 172.0), ("drip4", 150.0, 150.0)] { piece(name, scale, ui.Rect.new(x, 100.0, 20.0, end - 100.0), 10.0, .None, mut v) }
+        for (name, x) in [("gap1", 50.0f32), ("gap2", 90.0), ("gap3", 130.0)] { piece(name, scale, ui.Rect.new(x, 122.0, 20.0, 50.0), 10.0, .Some(ground), mut v) }
+        for (name, x) in [("rib1", 46.0f32), ("rib2", 77.0), ("rib3", 108.0), ("rib4", 139.0)] { piece(name, scale, ui.Rect.new(x, 64.0, 15.0, 46.0), 7.5, .Some(ground), mut v) }
+    }
+}
+
+/// A rounded piece at `at`, in the measures of the icon. Without a colour of its own it has the red of where it is, so that pieces that touch look
+/// like one.
+priv fn piece(key: str, scale: f32, at: ui.Rect, radius: f32, color: Option<u32>, mut v: ui.View<Msg>) {
+    let shape = match color {
+        .Some(rgb) => ui.Style { bg: ink(rgb), radius: radius * scale },
+        .None => ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(red_at(at.y), 1.0), to: ui.Color.from_rgb(red_at(at.y + at.h), 1.0), vertical: true }), radius: radius * scale },
+    }
+    let place = ui.Insets { left: (at.x - LEFT) * scale, top: (at.y - TOP) * scale, right: 0.0, bottom: 0.0, specified: true }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: place }) { mut v => v.rect("piece", ui.Box { style: v.style(shape), w: .Fixed(at.w * scale), h: .Fixed(at.h * scale) }) }
+}

@@ -1,0 +1,90 @@
+namespace hemodock.groups_tests
+
+priv fn made(id: str, name: str, project: str, is_up: bool) -> hemodock.docker.Container {
+    hemodock.docker.Container { id: id.clone(), name: name.clone(), image: "i", state: if is_up { .Running } else { .Exited }, status: "", is_unhealthy: false, project: project.clone(), ports: [] }
+}
+
+priv fn some() -> Vec<hemodock.docker.Container> {
+    [made("z", "zoo", "", true), made("w", "shop-web-1", "shop", true), made("o", "old", "", false), made("d", "shop-db-1", "shop", false), made("b", "blog-web-1", "blog", false), made("a", "api", "", true)]
+}
+
+test "projects stay together, and what's up comes first" {
+    let all = some()
+    let ids: Vec<str> = []
+    for g in hemodock.groups(all) {
+        let line = "${g.project}${if g.is_up { "+" } else { "-" }}"
+        for i in g.members { line.push(" ${all[i].id}") }
+        ids.push(move line)
+    }
+    assert ids == ["shop+ d w", "+ a", "+ z", "blog- b", "- o"]
+    assert hemodock.groups([]).len() == 0
+}
+
+test "a name leaves out its project, and its number when there's just one" {
+    let two: Vec<str> = ["shop-web-1", "shop-web-2", "shop-db-1", "mine"]
+    for (name, want) in [("shop-web-1", "web-1"), ("shop-web-2", "web-2"), ("shop-db-1", "db"), ("mine", "mine"), ("shop-", "shop-"), ("shop--1", "-1")] { assert hemodock.short_name(name, "shop", two) == want }
+    // A name that only starts the same isn't another one of it.
+    let app: Vec<str> = ["app-app-1", "app-app-runner-1"]
+    assert hemodock.short_name("app-app-1", "app", app) == "app" && hemodock.short_name("app-app-runner-1", "app", app) == "app-runner"
+    assert hemodock.short_name("shop-web-1", "", two) == "shop-web-1"
+}
+
+test "the arrow keys go down the list as it's shown, and pass over what's folded away" {
+    let m = hemodock.Model {}
+    m.hear(hemodock.News.Containers(some()))
+    assert m.picked == "z"
+    for (by, want) in [(-1i64, "a"), (-1i64, "w"), (-1i64, "d"), (-1i64, "d"), (9i64, "o")] {
+        m.change(hemodock.Msg.Step { by })
+        assert m.picked == want
+    }
+    m.change(hemodock.Msg.Fold { project: "blog" })
+    m.change(hemodock.Msg.Step { by: -1 })
+    assert m.picked == "b"
+    // From one that's folded away, it goes on with those next to it.
+    m.change(hemodock.Msg.Fold { project: "blog" })
+    m.change(hemodock.Msg.Step { by: 1 })
+    assert m.picked == "o"
+    m.change(hemodock.Msg.Pick { id: "b" })
+    m.change(hemodock.Msg.Step { by: -1 })
+    assert m.picked == "z"
+}
+
+test "a project stays as open as it was when its button stops it" {
+    let m = hemodock.Model {}
+    let all: Vec<hemodock.docker.Container> = [made("a", "p-a-1", "p", true)]
+    m.hear(hemodock.News.Containers(all.clone()))
+    m.change(hemodock.Msg.DoAll { project: "p" })
+    all[0].state = .Exited
+    m.hear(hemodock.News.Containers(all.clone()))
+    assert m.project("p") is .Some(g) && !g.is_up && m.is_open(g)
+    // One that stopped by itself is folded away.
+    let m = hemodock.Model {}
+    m.hear(hemodock.News.Containers(all.clone()))
+    assert m.project("p") is .Some(g) && !m.is_open(g)
+}
+
+test "a question about a project goes away when one of its containers changes, and only its own containers go" {
+    let m = hemodock.Model {}
+    let all: Vec<hemodock.docker.Container> = [made("a", "p-a-1", "p", false), made("b", "p-b-1", "p", false), made("c", "c", "", false)]
+    m.hear(hemodock.News.Containers(all.clone()))
+    m.change(hemodock.Msg.DeleteAll { project: "p" })
+    assert m.asks_about == ["a", "b"]
+    m.change(hemodock.Msg.Delete { ids: ["a", "b", "c"] })
+    assert m.take_order() is .None && m.asks_about.len() == 0
+    m.change(hemodock.Msg.DeleteAll { project: "p" })
+    let other = all.clone()
+    other[1] = made("b", "p-b-1", "p", true)
+    m.hear(hemodock.News.Containers(move other))
+    assert m.asks_about.len() == 0
+    m.change(hemodock.Msg.DeleteAll { project: "p" })
+    m.change(hemodock.Msg.DeleteAll { project: "" })
+    m.change(hemodock.Msg.DeleteAll { project: "none" })
+    assert m.asks_about.len() == 0
+}
+
+test "any number of orders can wait for a hand" {
+    let orders = std.sync.Channel.new<hemodock.Order>(0)
+    defer std.sync.Channel.release(move orders)
+    for i in 0..100 { assert orders.try_send(hemodock.Order { id: "${i}", action: .Stop }) is .Ok(_) }
+    assert orders.len() == 100
+}
