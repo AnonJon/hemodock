@@ -50,7 +50,7 @@ case ${1:-} in
         python3 mac/engine_test.py dist
         ssh-keygen -Y sign -f "$key" -n hemodock-release dist/checksums.txt
         gh release create "$tag" "dist/Hemodock_${version}_arm64.zip" "dist/Hemodock_${version}_sources.tar" dist/checksums.txt dist/checksums.txt.sig \
-            --repo "$repo" --target "$here" --draft --title "Hemodock $version" --generate-notes
+            --repo "$repo" --target "$here" --draft --title "$tag" --generate-notes
         echo "Only you can see it so far. Look at it, and then: mac/release.sh publish"
         ;;
     publish)
