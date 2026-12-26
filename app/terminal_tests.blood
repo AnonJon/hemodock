@@ -67,7 +67,7 @@ priv fn Screen.ends(mut s: Screen, number: u64, code: i64, why: str) {
     s.look()
 }
 
-priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.bytes).contains(words) }
+priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.name_bytes()).contains(words) }
 
 /// The lines on the screen of the shell that's shown.
 priv fn Screen.shows(s: Screen, words: str) -> bool {
@@ -174,8 +174,9 @@ test "leaving after a command that isn't there is no missing shell" {
 
 test "there's an end to how many can be open" {
     let s = open()
+    let first = s.m.containers[0].clone()
     for i in 2..10u64 {
-        s.m.containers.push(hemodock.docker.Container { id: "x${i}", ..s.m.containers[0] })
+        s.m.containers.push(hemodock.docker.Container { id: "x${i}", ..first.clone() })
         s.m.change(.Pick { id: "x${i}" })
     }
     assert s.m.shells.len() == hemodock.SHELLS && s.m.refusal_of("x9").contains("8 shells are open already")

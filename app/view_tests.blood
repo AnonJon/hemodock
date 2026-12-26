@@ -43,7 +43,7 @@ priv fn Screen.click(mut s: Screen, id: ui.Id) {
 }
 
 /// Everything on screen that a screen reader would read out.
-priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.bytes).contains(words) }
+priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.name_bytes()).contains(words) }
 
 priv fn area() -> ui.Id { ui.Id.root().child("all").child("window").child("main") }
 
@@ -403,8 +403,11 @@ test "a click of a screen reader does what a click does" {
     s.do_(.Activate { id: entry("3") })
     assert s.m.picked == "3"
     // Nothing inside a row takes the click instead, except for its button.
-    let inside = s.scene.a11y.curr.nodes.count { n => n.parent == entry("3") }
-    assert inside == 1
+    let row = entry("3")
+    assert s.scene.a11y.node(row.child("Stop")) is .Some(stop) && stop.parent == row
+    for part in [row.child("tile"), row.child("words"), row.child("words").child("name"), row.child("words").child("image")] {
+        assert s.scene.rect_of(part) is .Some(_) && s.scene.a11y.node(part) is .None
+    }
     s.do_(.Activate { id: entry("4").child("Stop") })
     assert s.m.picked == "3" && s.m.take_order() is .Some(o) && o.id == "4" && o.action is .Stop
 }

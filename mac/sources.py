@@ -15,7 +15,7 @@ import concurrent.futures, hashlib, io, pathlib, re, shutil, sys, tarfile, urlli
 HERE = pathlib.Path(__file__).resolve().parent
 CACHE = HERE / "cache/sources"
 RELEASE = "v3.25"
-BLOOD = "0.0.19"
+BLOOD = "0.0.24"
 # The versions in mac/docker.sh.
 TOOLS = dict(re.findall(r"^(docker|compose|buildx)=([\d.]+)$", (HERE / "docker.sh").read_text(), re.M))
 GITHUB = {"docker": ("docker/cli", TOOLS["docker"]), "compose": ("docker/compose", TOOLS["compose"]), "buildx": ("docker/buildx", TOOLS["buildx"])}

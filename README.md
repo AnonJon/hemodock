@@ -145,7 +145,7 @@ Hemodock and its engine have only run on one MacBook Pro with an M1 Pro and macO
 
 ## Build it
 
-With Blood 0.0.19:
+With Blood 0.0.24:
 
 ```sh
 blood build hemodock.main --release -o hemodock
