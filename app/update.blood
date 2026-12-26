@@ -1,0 +1,117 @@
+/// Newer versions of Hemodock: whether there's one, and putting it in place of this one. Nothing is installed before someone says so.
+namespace hemodock
+
+/// How often to look by itself, in seconds. It also looks when the window opens.
+pub const LOOK_AGAIN: i64 = 4 * 60 * 60
+
+/// Where the releases are.
+priv const RELEASES: str = "https://github.com/AnonJon/hemodock/releases"
+
+/// Something to ask of `update.sh`.
+@derive(std.Eq, std.Show)
+pub enum Wish {
+    /// Looks for a newer version.
+    Look
+    Install { version: str }
+}
+
+/// What the window knows about newer versions.
+@derive(std.Eq, std.Show)
+pub struct Update {
+    /// The version that runs.
+    pub version: str = ""
+    /// The folder with `update.sh`, or empty when this Hemodock isn't an app.
+    pub folder: str = ""
+    pub looks_by_itself: bool = true
+    /// The newer version, or empty.
+    pub newest: str = ""
+    /// This Hemodock can put it in its own place. If not, there's a command to paste.
+    pub can_install: bool = false
+    /// When it last looked, in seconds since 1970.
+    pub looked_at: Option<i64> = .None
+    pub doing: Option<Wish> = .None
+    /// Someone pressed the button, so they want to hear how it went.
+    pub is_asked: bool = false
+    /// How much of it is here, and how much there is, in bytes.
+    pub has: u64 = 0
+    pub of: u64 = 0
+    pub trouble: str = ""
+    /// It's in place, so Hemodock has to close and open again.
+    pub is_ready: bool = false
+}
+
+/// Whether version `a` is newer than `b`. Something that isn't a version is never newer.
+pub fn is_newer(a: str, b: str) -> bool {
+    let (Some(x), Some(y)) = (numbers(a), numbers(b)) else { return false }
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let (m, n) = (if i < x.len() { x[i] } else { 0 }, if i < y.len() { y[i] } else { 0 })
+        if m != n { return m > n }
+    }
+    false
+}
+
+/// The numbers in `1.20.3`.
+priv fn numbers(version: str) -> Option<Vec<u64>> {
+    let all: Vec<u64> = []
+    for part in version.split(".") {
+        let .Some(n) = (try std.text.parse_u64(part)).ok() else { return .None }
+        all.push(n)
+    }
+    .Some(all)
+}
+
+pub fn Update.is_installing(u: Update) -> bool { u.is_ready || u.doing is .Some(.Install { .. }) }
+
+/// The page that tells what's new.
+pub fn Update.page(u: Update) -> str { "${RELEASES}/tag/v${u.newest}" }
+
+/// How it stands, in a sentence.
+pub fn Update.text(u: Update) -> str {
+    match u.doing {
+        .Some(.Look) => return "Looking for a newer version…",
+        .Some(.Install { version }) => {
+            let (has, of) = (u.has, u.of)
+            return if of == 0 || has == 0 { "Getting ${version}…" } else if has < of { "Downloading ${version}: ${has / 1_000_000} of ${of / 1_000_000} MB" } else { "Installing ${version}…" }
+        },
+        _ => (),
+    }
+    if u.is_ready { "It's in place. Hemodock opens again in a moment." } else if u.newest != "" { "Hemodock ${u.newest} is out." } else if u.trouble != "" { u.trouble.clone() } else if u.looked_at is .Some(_) { "This is the newest version." } else { "Hemodock hasn't looked for a newer version yet." }
+}
+
+/// It's `now`, in seconds since 1970. Returns whether to look.
+pub fn Update.is_due(u: Update, now: i64) -> bool {
+    if !u.looks_by_itself || u.folder == "" || u.doing is .Some(_) || u.is_ready { return false }
+    let .Some(then) = u.looked_at else { return true }
+    // A clock that was set back starts over.
+    now - then >= LOOK_AGAIN || now < then
+}
+
+/// What `update.sh look` said: the newest version, and whether this Hemodock can replace itself.
+pub fn Update.hear(mut u: Update, went_well: bool, said: str) {
+    u.doing = .None
+    let words: Vec<str> = [w.clone() for w in said.trim().split(" ")]
+    if went_well && words.len() == 2 {
+        u.trouble = ""
+        u.newest = if is_newer(words[0], u.version) { words[0].clone() } else { "" }
+        u.can_install = words[1] == "yes"
+    } else if u.is_asked {
+        u.trouble = last_line(said)
+    }
+    u.is_asked = false
+}
+
+/// How installing went.
+pub fn Update.finish(mut u: Update, went_well: bool, said: str) {
+    u.doing = .None
+    u.has = 0
+    u.of = 0
+    u.is_ready = went_well
+    u.trouble = if went_well { "" } else { last_line(said) }
+}
+
+/// Scripts say what went wrong at the end.
+priv fn last_line(text: str) -> str {
+    let last = "That didn't work."
+    for l in text.lines() { if l.trim() != "" { last = l.trim().clone() } }
+    last
+}

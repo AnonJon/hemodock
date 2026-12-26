@@ -1,0 +1,46 @@
+/// Draws the page about newer versions.
+namespace hemodock
+
+priv fn update_page(m: Model, mut v: ui.View<Msg>) {
+    let u = m.update
+    let area = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true } })
+    let quiet = v.style(words(QUIET, 12.0, ui.FACE_REGULAR))
+    let plain = v.style(button(TEXT))
+    let is_free = u.doing is .None && !u.is_ready
+    v.col("update", ui.Box { style: area, w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v => v.text("name", "Updates", v.style(words(TEXT, 16.0, ui.FACE_SEMIBOLD))) }
+        v.col("card", ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(14.0), bg: ink(PANEL), border: ink(if u.newest != "" { RED } else { EDGE }), border_w: 1.0 }), w: .Fill, gap: 10.0 }) { mut v =>
+            v.row("state", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("now", cut(u.text(), 90), v.style(words(TEXT, 14.0, ui.FACE_MEDIUM)))
+                v.spacer("push", .Fill, .Fixed(0.0))
+                if is_free && u.newest == "" { v.button_styled("look", "Look now", plain, Msg.LookForUpdate) }
+                if is_free && u.newest != "" {
+                    v.button_styled("news", "What's new ↗", plain, Msg.OpenNews)
+                    if u.can_install { v.button_styled("install", "Update and restart", v.style(button(RED)), Msg.InstallUpdate) }
+                }
+            }
+            v.text_box("version", "You have Hemodock ${u.version}.", .Fill, .Hug, quiet)
+            if u.newest != "" && u.can_install { v.text_box("then", what_ends(m), .Fill, .Hug, quiet) }
+            if u.newest != "" && !u.can_install {
+                v.text_box("how", "Paste this in a terminal, and then open Hemodock again:", .Fill, .Hug, quiet)
+                v.row("line", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    code("code", command_text(.Update, ""), mut v)
+                    v.button_styled("do", if m.power.copied is .Some(.Update) { "Copied" } else { "Copy" }, plain, Msg.Run { errand: .Copy { what: .Update } })
+                }
+            }
+            if u.newest != "" && u.trouble != "" { v.text_box("trouble", u.trouble, .Fill, .Hug, v.style(words(RED, 12.0, ui.FACE_REGULAR))) }
+        }
+        v.row("self", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("what", if u.looks_by_itself { "Hemodock asks GitHub for a newer version when it opens, and every 4 hours. It installs nothing before you say so." } else { "Hemodock only looks for a newer version when you ask." }, .Fill, .Hug, quiet)
+            v.button_styled("change", if u.looks_by_itself { "Don't look by itself" } else { "Look by itself" }, plain, Msg.ToggleLooks)
+        }
+    }
+}
+
+/// What an update does to all that runs.
+pub fn what_ends(m: Model) -> str {
+    let n = m.open_shells().len()
+    let shells = if n == 0 { "" } else if n == 1 { " The shell in the Terminal tab ends." } else { " The ${n} shells in the Terminal tab end." }
+    let rest = if !(m.power.choice is .Ours) { "Your containers aren't touched." } else if m.power.stays_on { "Your containers go on running." } else { "The engine stops with the window, and all containers with it, as you chose." }
+    "Hemodock closes and opens again. ${rest}${shells}"
+}

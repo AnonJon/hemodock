@@ -13,7 +13,7 @@ test "a name makes a harmless file name" {
 test "nobody is sent to a docker command that will be gone" {
     assert hemodock.command_text(.Install, "") == "brew install docker"
     assert hemodock.command_text(.Install, "/private/var/folders/x/AppTranslocation/1/d/Hemodock.app/Contents/Resources/docker/docker") == "brew install docker"
-    assert hemodock.command_text(.Install, "/A b/docker") == "sudo mkdir -p /usr/local/bin && sudo ln -sf '/A b/docker' /usr/local/bin/docker"
+    assert hemodock.command_text(.Install, "/A b/docker") == "sudo '/A b/link'"
 }
 
 /// Runs what Terminal would, with a pretend `docker` that writes down what it's asked. `answer` is how its first run ends.

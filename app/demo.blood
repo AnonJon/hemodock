@@ -113,6 +113,9 @@ pub fn demo_clean(mut m: Model, chore: Chore) {
     }
 }
 
+/// Nothing newer is ever made up.
+pub fn demo_wish(mut m: Model, move wish: Wish) { m.hear(News.Wished { wish: move wish, went_well: true, said: "${m.update.version} yes" }) }
+
 /// A made-up shell, which only repeats what's typed.
 pub fn demo_shell(mut m: Model, w: hemodock.docker.Wire) {
     let prompt = "\u{1b}[1;32mroot@${if m.container() is .Some(c) { c.name.clone() } else { "" }}\u{1b}[0m:\u{1b}[1;34m/app\u{1b}[0m# "

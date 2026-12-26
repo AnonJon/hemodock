@@ -51,7 +51,48 @@ priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
         .Ok(.Engine(e)) => "engine ${e.state} with ${e.running}",
         .Ok(.NoEngine) => "no engine",
         .Ok(.Ran { errand, why, is_old }) => "${std.text.show(errand)} ran${why}${if is_old { ", old" } else { "" }}",
+        .Ok(.Hour { at }) => if at > 1_700_000_000 { "the time" } else { "a wrong time" },
+        .Ok(.Wished { wish, went_well, said }) => "${std.text.show(wish)} ${if went_well { "went well" } else { "failed" }}: ${said.trim()}",
+        .Ok(.Got { done, of }) => "${done} of ${of}",
         .Err(_) => "nothing",
+    }
+}
+
+test "the script that updates is asked what the window wishes, and its answer comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = "/tmp/hemodock-update-test-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        // It says how it was called. Installing shows half of the download first.
+        std.sys.write_text("${folder}/update.sh", "work=$$2
+if [ $$1 = look ]; then echo 9.9.9 yes > $$work/said; echo 0 > $$work/done; exit; fi
+(mkdir $$work/hemodock.x; printf 12345 > $$work/hemodock.x/Hemodock_$$3_arm64.zip; echo 10 > $$work/total; sleep 0.7; echo no luck > $$work/said; echo 1 > $$work/done) > /dev/null 2>&1 &
+")?
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(64)
+        defer std.sync.Channel.release(move box)
+        let wishes = std.sync.Channel.new<hemodock.Wish>(0)
+        defer std.sync.Channel.release(move wishes)
+        scope {
+            let stop = std.tasks.scope_token()
+            let updater = fork { hemodock.update(hemodock.Home { update: folder.clone() }, wishes, box, bell, stop) }
+            assert next(box) == "the time"
+            let _ = wishes.try_send(hemodock.Wish.Look)
+            assert next(box) == "Wish.Look went well: 9.9.9 yes"
+            let _ = wishes.try_send(hemodock.Wish.Install { version: "9.9.9" })
+            let last = next(box)
+            let has_seen_half = false
+            while last.contains(" of ") {
+                if last == "5 of 10" { has_seen_half = true }
+                last = next(box)
+            }
+            assert has_seen_half && last.ends_with("failed: no luck")
+            wishes.close()
+            stop.cancel()
+            std.tasks.Task.join_ok(move updater)
+        }
     }
 }
 

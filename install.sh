@@ -6,8 +6,12 @@
 # It downloads the app from GitHub, checks that it arrived whole, and puts it in Applications. It never asks for your
 # password. To get a certain version, end the line with: | sh -s -- 0.1.0
 #
-# The tests set HEMODOCK_FROM, where to download from, and HEMODOCK_TO, the folder to install in.
+# The tests set HEMODOCK_FROM, where to download from, and HEMODOCK_TO, the folder to install in. When Hemodock updates itself, it sets
+# HEMODOCK_TO too, and HEMODOCK_SIGNED, so that nothing is installed without the signature.
 set -eu
+
+# The public half of the key that releases are signed with. `mac/release.sh key` puts it here.
+key=""
 
 say() { printf '%s\n' "$1"; }
 die() { printf '%s\n' "$1" >&2; exit 1; }
@@ -61,6 +65,15 @@ main() {
     say "Downloading Hemodock $version..."
     zip=Hemodock_${version}_arm64.zip
     fetch "${HEMODOCK_FROM:-$home}/download/v$version/checksums.txt" "$tmp/checksums.txt"
+    # The signature covers the checksums, which have the version in the name of the file. So it can't be passed off as another one.
+    if [ -n "$key" ]; then
+        fetch "${HEMODOCK_FROM:-$home}/download/v$version/checksums.txt.sig" "$tmp/checksums.txt.sig"
+        echo "hemodock $key" > "$tmp/signers"
+        ssh-keygen -Y verify -f "$tmp/signers" -I hemodock -n hemodock-release -s "$tmp/checksums.txt.sig" < "$tmp/checksums.txt" > /dev/null 2>&1 ||
+            die "The download isn't signed by Hemodock, so nothing was installed."
+    elif [ -n "${HEMODOCK_SIGNED:-}" ]; then
+        die "This Hemodock can't check whose the download is, so nothing was installed."
+    fi
     fetch "${HEMODOCK_FROM:-$home}/download/v$version/$zip" "$tmp/$zip"
     want=$(awk -v name="$zip" '$2 == name { print $1 }' "$tmp/checksums.txt")
     got=$(shasum -a 256 "$tmp/$zip" | awk '{ print $1 }')

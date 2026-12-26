@@ -143,7 +143,9 @@ priv fn window(m: Model, mut v: ui.View<Msg>) {
         menu(m, mut v)
         if m.shows_list() { list(m, mut v) }
         v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if m.shows_engine() {
+            if m.is_on_update {
+                update_page(m, mut v)
+            } else if m.shows_engine() {
                 engine_page(m, mut v)
             } else if m.is_on_disk {
                 disk_page(m, mut v)

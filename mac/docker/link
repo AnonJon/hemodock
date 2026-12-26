@@ -1,0 +1,39 @@
+#!/bin/sh
+# Makes the docker command in this app work in every terminal, with compose and buildx:
+#
+#   sudo /Applications/Hemodock.app/Contents/Resources/docker/link            # puts links to them in /usr/local
+#   sudo /Applications/Hemodock.app/Contents/Resources/docker/link remove     # takes those links away
+#
+# It leaves what others put there alone. The tests set LINK_TO, the folder to use instead of /usr/local.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+to=${LINK_TO:-/usr/local}
+# One of the places where the docker command looks for them. Docker Desktop uses another one, and leaves a dead link there.
+more=$to/libexec/docker/cli-plugins
+
+# What's at $1 is a link to this app, or to a Hemodock that was somewhere else.
+is_ours() { case $(readlink "$1") in */Hemodock.app/Contents/Resources/docker/* | "$here"/*) true ;; *) false ;; esac; }
+
+# Makes $2 a link to $1, unless something that works is there already.
+link() {
+    if [ -e "$2" ] && ! is_ours "$2"; then
+        echo "$2 is there already, and stays as it is."
+    else
+        ln -sfn "$1" "$2"
+        echo "$2 is ready."
+    fi
+}
+
+unlink_() { if [ -L "$1" ] && is_ours "$1"; then rm -f "$1"; echo "$1 is gone."; fi; }
+
+case $here in */AppTranslocation/*) echo "Move Hemodock to Applications first, and open it from there." >&2; exit 1 ;; esac
+case ${1:-} in
+    "")
+        mkdir -p "$to/bin" "$more"
+        link "$here/docker" "$to/bin/docker"
+        for name in docker-compose docker-buildx; do link "$here/cli-plugins/$name" "$more/$name"; done
+        ;;
+    remove) for f in "$to/bin/docker" "$more/docker-compose" "$more/docker-buildx"; do unlink_ "$f"; done ;;
+    *) echo "Usage: link [remove]" >&2; exit 2 ;;
+esac

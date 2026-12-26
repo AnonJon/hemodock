@@ -25,6 +25,8 @@ pub struct Settings {
     @std.Json(omit_empty: true) pub stays_on: Option<bool> = .None
     /// The menu only shows its icons, also in a wide window.
     @std.Json(omit_empty: true) pub has_small_menu: Option<bool> = .None
+    /// Hemodock looks for a newer version by itself.
+    @std.Json(omit_empty: true) pub looks_for_updates: Option<bool> = .None
 }
 
 /// Where everything of the engine is.
@@ -36,6 +38,8 @@ pub struct Home {
     pub data: str = ""
     /// The `docker` command that came with this Hemodock, or empty.
     pub docker: str = ""
+    /// The folder with the script that updates this Hemodock, or empty when it isn't an app.
+    pub update: str = ""
 }
 
 pub fn Home.socket(h: Home) -> str { "${h.data}/run/docker.sock" }
@@ -49,14 +53,17 @@ pub enum Command {
     RunOurs
     /// Starts one in the Docker that the command uses anyway.
     RunYours
+    /// Installs the newest Hemodock.
+    Update
 }
 
 /// `packed` is the `docker` command that came with this Hemodock, or empty.
 pub fn command_text(c: Command, packed: str) -> str {
     match c {
         // macOS runs an app from a place that's gone later while it's still among the downloads, so nothing can point there.
-        .Install => if packed == "" || packed.contains("/AppTranslocation/") { "brew install docker" } else { "sudo mkdir -p /usr/local/bin && sudo ln -sf ${quote(packed)} /usr/local/bin/docker" },
+        .Install => if packed == "" || packed.contains("/AppTranslocation/") { "brew install docker" } else { "sudo ${quote("${packed[0..(packed.rfind("/") ?? 0)]}/link")}" },
         .RunOurs => "docker --context hemodock run -d -p 8080:80 nginx",
+        .Update => "curl -fsSL https://raw.githubusercontent.com/AnonJon/hemodock/main/install.sh | sh",
         .RunYours => "docker run -d -p 8080:80 nginx",
     }
 }
@@ -162,9 +169,11 @@ pub fn home(program: str, user: str, other: Home) -> Home needs { std.sys.Fs } {
     let beside = program[0..(program.rfind("/") ?? 0)].clone()
     let folder = if other.engine != "" { other.engine.clone() } else { "${beside}/../Resources/engine" }
     // This one is shown, so it's without the dots.
-    let docker = "${beside[0..(beside.rfind("/") ?? 0)]}/Resources/docker/docker"
+    let resources = "${beside[0..(beside.rfind("/") ?? 0)]}/Resources"
+    let docker = "${resources}/docker/docker"
+    let update = "${resources}/update"
     let is_there = std.sys.Fs.exists("${folder}/engine") ?? false
-    Home { engine: if is_there { folder } else { "" }, data: if other.data != "" { other.data.clone() } else { "${user}/Library/Application Support/Hemodock" }, docker: if std.sys.Fs.exists(docker) ?? false { docker } else { "" } }
+    Home { engine: if is_there { folder } else { "" }, data: if other.data != "" { other.data.clone() } else { "${user}/Library/Application Support/Hemodock" }, docker: if std.sys.Fs.exists(docker) ?? false { docker } else { "" }, update: if std.sys.Fs.exists("${update}/update.sh") ?? false { update } else { "" } }
 }
 
 /// What was saved, or what's usual when there's nothing or it makes no sense.

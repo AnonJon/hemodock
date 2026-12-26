@@ -52,7 +52,7 @@ pub fn main() -> u8 {
         // The tests set the two HEMODOCK ones.
         let h = home(std.sys.Process.self_path() ?? "", user, Home { engine: std.sys.Env.var("HEMODOCK_ENGINE") ?? "", data: std.sys.Env.var("HEMODOCK_HOME") ?? "" })
         let room: Room = if h.engine == "" { .NoEngine } else if docker_host != "" { .Fixed } else { .Free }
-        try { show(yours, h, std.sys.Env.var("DOCKER_CONFIG") ?? "${user}/.docker", power(load(h), room), load(h).has_small_menu ?? false, find_command(user))? } catch {
+        try { show(yours, h, std.sys.Env.var("DOCKER_CONFIG") ?? "${user}/.docker", power(load(h), room), load(h), find_command(user))? } catch {
             e => {
                 std.sys.Stdio.eprintln("hemodock: ${std.text.show(e)}")
                 1
@@ -62,12 +62,12 @@ pub fn main() -> u8 {
 }
 
 /// Shows the window until it's closed. `yours` is where Docker could be when it's not Hemodock's own engine that is shown.
-priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power, has_small_menu: bool, command: str) -> u8
+priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power, saved: Settings, command: str) -> u8
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<Window, Msg>()
     defer r.close()
     r.font(ui.FACE_USER, "Menlo", 3)
-    let m = Model { power: first.clone(), has_small_menu }
+    let m = Model { power: first.clone(), has_small_menu: saved.has_small_menu ?? false, update: Update { version: VERSION.clone(), folder: h.update.clone(), looks_by_itself: saved.looks_for_updates ?? true } }
     let ours: Vec<str> = [h.socket()]
     loop {
         let is_ours = m.power.choice is .Ours
@@ -80,9 +80,11 @@ priv fn show(yours: Vec<str>, h: Home, docker: str, first: Power, has_small_menu
         if !m.is_leaving {
             // Its containers stop with it, so only when that's what was chosen.
             if is_ours && !m.power.stays_on { scope { let _ = (try hemodock.docker.stop_engine(h.socket(), std.tasks.scope_token())).ok() } }
+            // The very last thing, because the new one opens once this one is gone.
+            if m.update.is_ready { reopen(h) }
             return 0
         }
-        m = Model { width: m.width, height: m.height, power: power(m.power.settings(), .Free), is_on_engine: m.is_on_engine, has_small_menu: m.has_small_menu }
+        m = Model { width: m.width, height: m.height, power: power(m.power.settings(), .Free), update: m.update.clone(), is_on_engine: m.is_on_engine, has_small_menu: m.has_small_menu }
     }
 }
 
@@ -104,6 +106,8 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
     defer std.sync.Channel.release(move orders)
     let errands = std.sync.Channel.new<Errand>(0)
     defer std.sync.Channel.release(move errands)
+    let wishes = std.sync.Channel.new<Wish>(0)
+    defer std.sync.Channel.release(move wishes)
     let inboxes: Vec<std.sync.Channel<hemodock.docker.Wire>> = [std.sync.Channel.new<hemodock.docker.Wire>(0) for _ in 0..SHELLS]
     defer { for i in move inboxes { std.sync.Channel.release(move i) } }
     let docker_command = m.power.docker.clone()
@@ -117,13 +121,15 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
         let cleaner = fork { clean(places, chores, box, bell, stop) }
         let keeper = fork { tend(h, docker, errands, box, bell, stop) }
         let shells = fork { run_shells(places, inboxes, box, bell, stop) }
-        run(mut r, mut m, h, box, jobs, links, orders, chores, errands, inboxes, ear)
+        let updater = fork { update(h, wishes, box, bell, stop) }
+        run(mut r, mut m, h, box, jobs, links, orders, chores, errands, wishes, inboxes, ear)
         // Everyone who waits for the window has to hear that it's gone.
         jobs.close()
         links.close()
         orders.close()
         chores.close()
         errands.close()
+        wishes.close()
         for i in inboxes { i.close() }
         box.close()
         stop.cancel()
@@ -134,11 +140,12 @@ priv fn show_one(mut r: ui.app.Runner<Window, Msg>, mut m: Model, places: Vec<st
         std.tasks.Task.join_ok(move cleaner)
         std.tasks.Task.join_ok(move keeper)
         std.tasks.Task.join_ok(move shells)
+        std.tasks.Task.join_ok(move updater)
     }
     hang_up(places, m.open_shells())
 }
 
-priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, links: std.sync.Channel<Link>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, errands: std.sync.Channel<Errand>, inboxes: Vec<std.sync.Channel<hemodock.docker.Wire>>, ear: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, links: std.sync.Channel<Link>, orders: std.sync.Channel<Order>, chores: std.sync.Channel<Chore>, errands: std.sync.Channel<Errand>, wishes: std.sync.Channel<Wish>, inboxes: Vec<std.sync.Channel<hemodock.docker.Wire>>, ear: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     let saved = m.settings(load(h))
     let heard = std.bytes.Bytes.with_capacity(256)
     loop {
@@ -168,6 +175,7 @@ priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.s
                 while m.take_order() is .Some(order) { let _ = orders.try_send(move order) }
                 if m.take_chore() is .Some(chore) { let _ = chores.try_send(move chore) }
                 if m.take_errand() is .Some(errand) { let _ = errands.try_send(errand) }
+                if m.take_wish() is .Some(wish) { let _ = wishes.try_send(move wish) }
                 clipboard(mut m, handle)
                 while m.take_sent() is .Some(s) { let _ = inboxes[s.hand].try_send(s.wire) }
             })
@@ -175,7 +183,7 @@ priv fn run(mut r: ui.app.Runner<Window, Msg>, mut m: Model, h: Home, box: std.s
             saved = m.settings(load(h))
             if (try save(h, saved)) is .Err(e) { m.power.trouble = "Your choice couldn't be saved: ${std.text.show(e)}" }
         }
-        if !goes_on || m.is_leaving { return }
+        if !goes_on || m.is_leaving || m.update.is_ready { return }
     }
 }
 
@@ -227,6 +235,7 @@ priv fn show_demo() -> u8 needs { std.sys.Clock, ui.WindowHost } {
     defer r.close()
     r.font(ui.FACE_USER, "Menlo", 3)
     let m = demo_model()
+    m.update = Update { version: VERSION.clone(), folder: "none" }
     loop {
         let handle = r.window_handle(.Main)
         let goes_on = r.next(mut m,
@@ -244,6 +253,7 @@ priv fn show_demo() -> u8 needs { std.sys.Clock, ui.WindowHost } {
                 while m.take_order() is .Some(order) { demo_act(mut m, order) }
                 if m.take_chore() is .Some(chore) { demo_clean(mut m, chore) }
                 if m.take_errand() is .Some(errand) { demo_run(mut m, errand) }
+                if m.take_wish() is .Some(wish) { demo_wish(mut m, move wish) }
             })
         if !goes_on { return 0 }
     }

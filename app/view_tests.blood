@@ -380,7 +380,7 @@ test "the docker command that came along is offered instead of Homebrew's" {
     m.power.packed = "/Applications/Hemodock.app/Contents/Resources/docker/docker"
     m.hear(hemodock.News.Containers([]))
     let s = open(m)
-    assert s.says("Hemodock brings the docker command along") && s.says("sudo ln -sf /Applications/Hemodock.app/Contents/Resources/docker/docker /usr/local/bin/docker") && !s.says("brew")
+    assert s.says("Hemodock brings the docker command along") && s.says("sudo /Applications/Hemodock.app/Contents/Resources/docker/link") && !s.says("brew")
 }
 
 test "another Docker without containers gets the plain command, and nothing about the engine" {
@@ -620,4 +620,35 @@ test "a narrow window has no such button, and remembers what was chosen for a wi
     s.m.has_small_menu = true
     s.m.change(hemodock.Msg.Resize { width: 1200.0, height: 700.0 })
     assert s.m.is_menu_small()
+}
+
+test "a newer version shows in the menu, and its page installs it" {
+    let m = some()
+    m.update = hemodock.Update { version: "0.1.0", folder: "/f" }
+    let s = open(m)
+    s.click(on_menu("update"))
+    assert s.says("You have Hemodock 0.1.0.") && s.says("hasn't looked") && !s.says("Update and restart")
+    let card = area().child("update").child("card")
+    s.click(card.child("state").child("look"))
+    assert s.m.take_wish() == .Some(hemodock.Wish.Look) && s.says("Looking for a newer version")
+    s.m.hear(hemodock.News.Wished { wish: .Look, went_well: true, said: "0.2.0 yes" })
+    s.look()
+    assert s.says("Updates, 0.2.0 is out") && s.says("Hemodock 0.2.0 is out.") && s.says("Hemodock closes and opens again.")
+    s.click(card.child("state").child("news"))
+    assert s.m.take_link() == .Some(hemodock.Link { id: "", goal: .Page { url: "https://github.com/AnonJon/hemodock/releases/tag/v0.2.0" } })
+    s.click(card.child("state").child("install"))
+    assert s.m.take_wish() == .Some(hemodock.Wish.Install { version: "0.2.0" }) && !s.says("Update and restart")
+    // The other pages go on as always.
+    s.click(on_menu("containers"))
+    assert s.says("shop-web-1") && !s.says("You have Hemodock")
+}
+
+test "one that can't replace itself shows the command instead" {
+    let m = some()
+    m.update = hemodock.Update { version: "0.1.0", folder: "/f", newest: "0.2.0", can_install: false }
+    let s = open(m)
+    s.click(on_menu("update"))
+    assert s.says("curl -fsSL https://raw.githubusercontent.com/AnonJon/hemodock/main/install.sh | sh") && !s.says("Update and restart")
+    s.click(area().child("update").child("card").child("line").child("do"))
+    assert s.m.take_errand() == .Some(hemodock.Errand.Copy { what: .Update })
 }

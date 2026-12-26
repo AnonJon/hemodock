@@ -135,6 +135,6 @@ test "saving the menu never changes which Docker was chosen" {
     for room in [hemodock.Room.Fixed, .NoEngine, .Free] {
         let m = hemodock.Model { power: hemodock.power(there, room) }
         m.change(hemodock.Msg.ToggleMenu)
-        assert m.settings(there) == hemodock.Settings { engine: "ours", stays_on: .Some(false), has_small_menu: .Some(true) }
+        assert m.settings(there) == hemodock.Settings { engine: "ours", stays_on: .Some(false), has_small_menu: .Some(true), looks_for_updates: .Some(true) }
     }
 }

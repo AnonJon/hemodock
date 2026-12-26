@@ -1,0 +1,117 @@
+/// Newer versions of Hemodock.
+namespace hemodock.update_tests
+
+/// A window of version 0.1.0 that's an app.
+priv fn app() -> hemodock.Model { hemodock.Model { update: hemodock.Update { version: "0.1.0", folder: "/f" } } }
+
+/// One that knows of 0.2.0.
+priv fn behind(can_install: bool) -> hemodock.Model {
+    let m = app()
+    m.hear(hemodock.News.Hour { at: 1000 })
+    assert m.take_wish() == .Some(hemodock.Wish.Look)
+    m.hear(hemodock.News.Wished { wish: .Look, went_well: true, said: if can_install { "0.2.0 yes\n" } else { "0.2.0 no\n" } })
+    m
+}
+
+test "a version is newer by its numbers, and nothing else ever is" {
+    for (a, b) in [("0.2.0", "0.1.0"), ("0.1.10", "0.1.9"), ("1.0", "0.9.9"), ("0.1.0.1", "0.1.0")] { assert hemodock.is_newer(a, b) && !hemodock.is_newer(b, a) }
+    for (a, b) in [("0.1.0", "0.1.0"), ("0.1", "0.1.0"), ("", "0.1.0"), ("0.2.0-beta", "0.1.0"), ("9..9", "0.1.0"), ("latest", "0.1.0"), ("0.2.0", "")] { assert !hemodock.is_newer(a, b) }
+}
+
+test "it looks when the window opens and every 4 hours, unless someone switched that off" {
+    let m = behind(true)
+    assert m.update.newest == "0.2.0"
+    m.hear(hemodock.News.Hour { at: 1000 + hemodock.LOOK_AGAIN - 1 })
+    assert m.take_wish() is .None
+    m.hear(hemodock.News.Hour { at: 1000 + hemodock.LOOK_AGAIN })
+    assert m.take_wish() == .Some(hemodock.Wish.Look)
+    // Not while it's looking already.
+    m.hear(hemodock.News.Hour { at: 1000 + 3 * hemodock.LOOK_AGAIN })
+    assert m.take_wish() is .None
+    m.hear(hemodock.News.Wished { wish: .Look, went_well: true, said: "0.2.0 yes" })
+    // A clock that was set back.
+    m.hear(hemodock.News.Hour { at: 5 })
+    assert m.take_wish() == .Some(hemodock.Wish.Look)
+
+    let quiet = app()
+    quiet.change(hemodock.Msg.ToggleLooks)
+    quiet.hear(hemodock.News.Hour { at: 1000 })
+    assert quiet.take_wish() is .None && quiet.settings(hemodock.Settings {}).looks_for_updates == .Some(false)
+    quiet.change(hemodock.Msg.LookForUpdate)
+    assert quiet.take_wish() == .Some(hemodock.Wish.Look)
+    // Built from source, there's nothing to replace.
+    let bare = hemodock.Model {}
+    bare.hear(hemodock.News.Hour { at: 1000 })
+    bare.change(hemodock.Msg.LookForUpdate)
+    assert bare.take_wish() is .None
+}
+
+test "when GitHub can't be reached, only someone who asked hears of it" {
+    let m = app()
+    m.hear(hemodock.News.Hour { at: 1000 })
+    m.hear(hemodock.News.Wished { wish: .Look, went_well: false, said: "GitHub can't be reached.\n" })
+    assert m.update.trouble == ""
+    m.change(hemodock.Msg.LookForUpdate)
+    m.hear(hemodock.News.Wished { wish: .Look, went_well: false, said: "GitHub can't be reached.\n" })
+    assert m.update.text() == "GitHub can't be reached."
+    // What was found before stays.
+    let b = behind(true)
+    b.change(hemodock.Msg.LookForUpdate)
+    b.hear(hemodock.News.Wished { wish: .Look, went_well: false, said: "" })
+    assert b.update.newest == "0.2.0"
+}
+
+test "an older or the same version isn't offered, nor one that isn't a version" {
+    for said in ["0.1.0 yes", "0.0.9 yes", "9.9.9;x yes", "<html> yes", "yes", ""] {
+        let m = app()
+        m.change(hemodock.Msg.LookForUpdate)
+        m.hear(hemodock.News.Wished { wish: .Look, went_well: true, said: said.clone() })
+        m.change(hemodock.Msg.InstallUpdate)
+        m.take_wish()
+        assert m.update.newest == "" && !m.update.is_installing()
+    }
+}
+
+test "it's installed once, when someone says so, and then Hemodock opens again" {
+    let m = behind(true)
+    assert !m.update.is_installing()
+    m.change(hemodock.Msg.InstallUpdate)
+    m.change(hemodock.Msg.InstallUpdate)
+    assert m.take_wish() == .Some(hemodock.Wish.Install { version: "0.2.0" }) && m.take_wish() is .None
+    m.hear(hemodock.News.Got { done: 45_000_000, of: 145_000_000 })
+    assert m.update.text() == "Downloading 0.2.0: 45 of 145 MB"
+    m.hear(hemodock.News.Got { done: 145_000_000, of: 145_000_000 })
+    assert m.update.text() == "Installing 0.2.0…"
+    // The other Docker would start everything over, and lose sight of it.
+    m.power = hemodock.power(hemodock.Settings {}, .Free)
+    m.change(hemodock.Msg.Choose { choice: .Ours })
+    assert !m.is_leaving
+    m.hear(hemodock.News.Wished { wish: .Install { version: "0.2.0" }, went_well: true, said: "Installed it" })
+    assert m.update.is_ready && m.update.is_installing()
+}
+
+test "when installing fails, it says why, and can be tried again" {
+    let m = behind(true)
+    m.change(hemodock.Msg.InstallUpdate)
+    m.take_wish()
+    m.hear(hemodock.News.Wished { wish: .Install { version: "0.2.0" }, went_well: false, said: "Downloading Hemodock 0.2.0...\nThe download isn't signed by Hemodock, so nothing was installed.\n\n" })
+    assert !m.update.is_ready && m.update.trouble == "The download isn't signed by Hemodock, so nothing was installed."
+    m.change(hemodock.Msg.InstallUpdate)
+    assert m.update.trouble == "" && m.take_wish() is .Some(_)
+}
+
+test "one that can't replace itself doesn't try" {
+    let m = behind(false)
+    m.change(hemodock.Msg.InstallUpdate)
+    assert m.take_wish() is .None && m.update.newest == "0.2.0"
+}
+
+test "it says what an update ends" {
+    let m = behind(true)
+    m.power = hemodock.power(hemodock.Settings { engine: "ours" }, .Free)
+    assert hemodock.what_ends(m).ends_with("Your containers go on running.")
+    m.power.stays_on = false
+    assert hemodock.what_ends(m).contains("all containers with it")
+    m.power = hemodock.power(hemodock.Settings { engine: "yours" }, .Free)
+    assert hemodock.what_ends(m).ends_with("Your containers aren't touched.")
+}

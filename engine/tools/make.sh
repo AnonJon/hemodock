@@ -12,6 +12,7 @@ rm -rf "$new"
 out/engine setup "$new" 2048
 tr -d '\r' < "$new/run/setup.log" | sed -n '/^PACKAGES$/,/^END$/p' | sed '1d;$d' > out/packages.txt
 grep -a -E 'Docker|SETUP' "$new/run/setup.log" || cat "$new/run/setup.log"
+python3 -I tools/origins.py
 size=$(sed -n 's/^SETUP OK \([0-9]*\).*/\1/p' "$new/run/setup.log")
 [ -n "$size" ] || exit 1
 truncate -s "$size" "$new/run/disk.img"

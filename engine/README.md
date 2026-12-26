@@ -126,8 +126,8 @@ faster the second time. For that, every container gets a `/dev/rosetta`, which `
 - `blood test` in `host` checks the decisions, and `tools/live.py` checks the real thing in throwaway folders, in 5 minutes. It
   needs the internet, and ports 981, 18060 to 18065, 18070 to 18072, 18080 to 18087, 18090, 18095, 18260 to 18281 and 18300. For the update it makes an
   engine with an older Docker once, in `cache/old`.
-- `out/packages.txt` lists the programs in Linux with their licences. Several are under the GPL, so whoever gives the app to others has to
-  offer their source code too.
+- `out/packages.txt` lists the programs in Linux with their licences, and `out/origins.txt` where the source code of each one is. Several are
+  under the GPL, so whoever gives the app to others has to offer their source code too. `mac/sources.py` collects it for that.
 
 Linux starts with `init_on_alloc=0`. Otherwise it would fill the memory that it hands over with zeros first, and so have macOS unpack all of
 it. That setting is only a second line of defence against mistakes in Linux itself, and it's off in Linux unless someone turns it on, as Alpine does.

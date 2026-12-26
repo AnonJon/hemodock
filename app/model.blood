@@ -31,6 +31,12 @@ pub enum News {
     NoEngine
     /// `errand` is done, or not. `why` is what there is to say about it, and `is_old` that another version runs and was left alone.
     Ran { errand: Errand, why: str, is_old: bool }
+    /// What time it is, in seconds since 1970. This comes every now and then.
+    Hour { at: i64 }
+    /// How `wish` went, and what was said about it.
+    Wished { wish: Wish, went_well: bool, said: str }
+    /// This much of the newer version is here, in bytes.
+    Got { done: u64, of: u64 }
 }
 
 /// What a shell in the Terminal tab does.
@@ -155,6 +161,12 @@ pub enum Msg {
     /// Does it at once.
     Run { errand: Errand }
     ToggleStaysOn
+    ShowUpdate
+    LookForUpdate
+    InstallUpdate
+    /// Opens the page about the newer version in the browser.
+    OpenNews
+    ToggleLooks
     /// Makes the menu small, or as wide as it was.
     ToggleMenu
 }
@@ -219,6 +231,11 @@ pub struct Model {
     has_small_menu: bool = false
     /// The page about the engine is in view.
     is_on_engine: bool = false
+    update: Update = Update {}
+    /// The page about newer versions is in view.
+    is_on_update: bool = false
+    /// The next thing to ask of `update.sh`, until someone takes it.
+    wish: Option<Wish> = .None
     /// Work on the engine, until someone takes it.
     errand: Option<Errand> = .None
     /// Someone chose another Docker, so everything has to start over with that one.
@@ -251,11 +268,11 @@ pub fn Model.is_menu_small(m: Model) -> bool { m.has_small_menu || m.is_slim() }
 /// What to save. `there` is what's saved now: which Docker to show stays as it is when this window has no say in that.
 pub fn Model.settings(m: Model, there: Settings) -> Settings {
     let from = if m.power.room is .Free { m.power.settings() } else { there.clone() }
-    Settings { engine: from.engine.clone(), stays_on: from.stays_on, has_small_menu: .Some(m.has_small_menu) }
+    Settings { engine: from.engine.clone(), stays_on: from.stays_on, has_small_menu: .Some(m.has_small_menu), looks_for_updates: .Some(m.update.looks_by_itself) }
 }
 
 /// The list of containers is in view.
-pub fn Model.shows_list(m: Model) -> bool { !m.is_on_disk && !m.shows_engine() && m.containers.len() > 0 }
+pub fn Model.shows_list(m: Model) -> bool { !m.is_on_disk && !m.shows_engine() && !m.is_on_update && m.containers.len() > 0 }
 
 /// How much room there is next to the menu and the list.
 pub fn Model.main_width(m: Model) -> f32 {
@@ -302,7 +319,29 @@ pub fn Model.take_errand(mut m: Model) -> Option<Errand> {
 pub fn Model.has_to_choose(m: Model) -> bool { m.power.room is .Free && !m.power.is_chosen && m.trouble != "" }
 
 /// Whether the page about the engine shows. It also does when someone has to choose.
-pub fn Model.shows_engine(m: Model) -> bool { m.is_on_engine || m.has_to_choose() && !m.is_on_disk }
+pub fn Model.shows_engine(m: Model) -> bool { m.is_on_engine || m.has_to_choose() && !m.is_on_disk && !m.is_on_update }
+
+/// The containers are in view, or the steps to a first one.
+pub fn Model.shows_containers(m: Model) -> bool { !m.is_on_disk && !m.is_on_update && !m.shows_engine() }
+
+pub fn Model.take_wish(mut m: Model) -> Option<Wish> {
+    let wish = m.wish.clone()
+    m.wish = .None
+    wish
+}
+
+priv fn Model.ask(mut m: Model, move wish: Wish) {
+    if m.update.doing is .Some(_) || m.update.is_ready || m.update.folder == "" { return }
+    m.update.doing = .Some(wish.clone())
+    m.wish = .Some(move wish)
+}
+
+/// Leaves whatever page is in view.
+priv fn Model.turn(mut m: Model) {
+    m.is_on_disk = false
+    m.is_on_engine = false
+    m.is_on_update = false
+}
 
 /// Docker answers, but has no containers at all.
 pub fn Model.is_empty(m: Model) -> bool { m.has_looked && m.trouble == "" && m.containers.len() == 0 }
@@ -431,6 +470,15 @@ pub fn Model.hear(mut m: Model, news: News) {
         },
         .Engine(now) => m.power.hear(now),
         .NoEngine => if m.power.miss() { m.begin(.Start) },
+        .Hour { at } => if m.update.is_due(at) {
+            m.update.looked_at = .Some(at)
+            m.ask(.Look)
+        },
+        .Wished { wish, went_well, said } => if wish is .Look { m.update.hear(went_well, said) } else { m.update.finish(went_well, said) },
+        .Got { done, of } => {
+            m.update.has = done
+            m.update.of = of
+        },
         .Ran { errand, why, is_old } => {
             m.power.doing = .None
             match errand {
@@ -472,8 +520,7 @@ priv fn Model.follow(mut m: Model, msg: Msg) {
             m.fit()
         },
         .Pick { id } => {
-            m.is_on_disk = false
-            m.is_on_engine = false
+            m.turn()
             m.pick(id)
             m.show_shell()
         },
@@ -498,8 +545,8 @@ priv fn Model.follow(mut m: Model, msg: Msg) {
             m.link = .Some(Link { id: id.clone(), goal: .Shell { name: c.name.clone() } })
         },
         .ShowDisk { kind } => {
+            m.turn()
             m.is_on_disk = true
-            m.is_on_engine = false
             m.asks_about = []
             m.page.turn_to(kind)
             if !m.page.has_looked { m.look() }
@@ -521,20 +568,32 @@ priv fn Model.follow(mut m: Model, msg: Msg) {
         },
         .Step { by } => {
             let .Some(id) = m.beside(by) else { return }
-            m.is_on_disk = false
-            m.is_on_engine = false
+            m.turn()
             m.pick(id)
         },
         .ShowEngine => {
+            m.turn()
             m.is_on_engine = true
-            m.is_on_disk = false
             m.asks_about = []
         },
-        .ShowContainers => {
-            m.is_on_disk = false
-            m.is_on_engine = false
+        .ShowContainers => m.turn(),
+        .ShowUpdate => {
+            m.turn()
+            m.is_on_update = true
+            m.asks_about = []
         },
-        .Choose { choice } => if m.power.room is .Free {
+        .LookForUpdate => {
+            m.update.trouble = ""
+            m.update.is_asked = true
+            m.ask(.Look)
+        },
+        .InstallUpdate => if m.update.newest != "" && m.update.can_install {
+            m.update.trouble = ""
+            m.ask(.Install { version: m.update.newest.clone() })
+        },
+        .OpenNews => if m.update.newest != "" { m.link = .Some(Link { id: "", goal: .Page { url: m.update.page() } }) },
+        .ToggleLooks => m.update.looks_by_itself = !m.update.looks_by_itself,
+        .Choose { choice } => if m.power.room is .Free && !m.update.is_installing() {
             // Whoever had to choose goes on to the containers. Whoever came to change it stays.
             if m.has_to_choose() { m.is_on_engine = false }
             m.is_leaving = choice != m.power.choice

@@ -16,7 +16,7 @@ SOCK = str(DATA / "run/docker.sock")
 QUIT = """#import <AppKit/AppKit.h>
 int main(int n, char **a) {
   NSRunningApplication *x = [NSRunningApplication runningApplicationWithProcessIdentifier:atoi(a[1])];
-  for (int i = 0; i < 50; i++) {
+  for (int i = 0; i < 200; i++) {
     if (x.isFinishedLaunching && [x terminate]) return 0;
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   }
@@ -63,7 +63,7 @@ windows = []
 
 
 def open_app():
-    env = {"HOME": str(USER), "PATH": "/usr/bin:/bin", "TMPDIR": str(ROOT)}
+    env = {"HOME": str(USER), "PATH": "/usr/bin:/bin", "TMPDIR": str(ROOT), "HEMODOCK_FROM": "http://127.0.0.1:9"}
     p = subprocess.Popen([APP / "Contents/MacOS/hemodock"], env=env, stderr=open(ROOT / "said", "a")); windows.append(p)
     time.sleep(1.5); assert p.poll() is None, (ROOT / "said").read_text()
     return p
@@ -100,6 +100,19 @@ def main():
         env={"HOME": str(USER), "PATH": "/usr/bin:/bin", "DOCKER_HOST": f"unix://{SOCK}"})
     assert docker.stdout.split() == ["in", "13"], docker
     print("  the docker command that comes along gets into a container")
+    config, work = ROOT / "config", ROOT / "work"
+    config.mkdir(); (work / "x").mkdir(parents=True)
+    (config / "config.json").write_text(json.dumps({"cliPluginsExtraDirs": [str(APP / "Contents/Resources/docker/cli-plugins")]}))
+    def cli(*a):
+        r = subprocess.run([APP / "Contents/Resources/docker/docker", *a], cwd=work, capture_output=True, text=True, timeout=60,
+            env={"HOME": str(ROOT / "work/x"), "PATH": "/usr/bin:/bin", "DOCKER_HOST": f"unix://{SOCK}", "DOCKER_CONFIG": str(config)})
+        assert r.returncode == 0, (a, r.stdout, r.stderr); return r.stdout + r.stderr
+    (work / "Dockerfile").write_text("FROM toy:1\nRUN --mount=type=cache,target=/c echo built > /said\nCMD cat /said\n")
+    (work / "compose.yaml").write_text("services:\n  first:\n    build: .\n    image: made\n  second:\n    image: made\n    pull_policy: never\n    depends_on: {first: {condition: service_completed_successfully}}\n    command: ping -c 1 -w 5 second\n")
+    said = cli("compose", "-p", "pair", "up", "--build")
+    assert "built" in said and "1 packets received" in said, said
+    cli("compose", "-p", "pair", "down", "--rmi", "all"); assert "pair" not in cli("ps", "-a", "--format", "{{.Names}}")
+    print("  compose and buildx come along too, and build and run a project")
 
     # How the window ends the shells of its Terminal tab. Docker leaves them running when only the connection goes.
     script = CODE.parent.joinpath("docker/shell.blood").read_text().split('HANG_UP: str = "')[1].split('done"')[0].replace('\\"', '"').replace("$$", "$") + "done"

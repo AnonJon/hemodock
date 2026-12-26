@@ -72,7 +72,7 @@ priv fn position(all: Vec<Shell>, is_it: |Shell| -> bool) -> Option<u64> {
 
 /// The shell on screen.
 pub fn Model.shown_shell(m: Model) -> Option<u64> {
-    if !(m.tab is .Terminal) || m.is_on_disk || m.shows_engine() || m.container() is .None { return .None }
+    if !(m.tab is .Terminal) || !m.shows_containers() || m.container() is .None { return .None }
     m.shell_at(m.picked)
 }
 

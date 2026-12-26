@@ -3,7 +3,7 @@
 
 FOLDER is what mac/bundle.sh made. Nothing outside a temporary folder is touched.
 """
-import hashlib, http.server, os, pathlib, plistlib, re, shutil, subprocess, sys, tempfile, threading
+import concurrent.futures, hashlib, http.server, os, pathlib, plistlib, re, shutil, subprocess, sys, tempfile, threading, time
 
 SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "install.sh"
 DIST = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "dist").resolve()
@@ -44,8 +44,25 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 ROOT = pathlib.Path(tempfile.mkdtemp(prefix="hemodock-test."))
 
 
+def new_key(name):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", ROOT / f"{name}.key"], check=True)
+    return ROOT / f"{name}.key"
+
+
+def with_key(key=None):
+    """install.sh with the public half of `key`, or without any, whatever the real one is."""
+    public = " ".join(pathlib.Path(f"{key}.pub").read_text().split()[:2]) if key else ""
+    text, n = re.subn(rb'^key=".*"$', f'key="{public}"'.encode(), SCRIPT.read_bytes(), flags=re.M)
+    assert n == 1
+    return text
+
+
+def sign(data, key, purpose="hemodock-release"):
+    return subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", purpose], input=data, capture_output=True, check=True).stdout
+
+
 class Case:
-    def __init__(self, name, data=GOOD, checksums=None):
+    def __init__(self, name, data=GOOD, checksums=None, signature=None):
         self.name = name
         self.dir = ROOT / name
         self.to = self.dir / "My Apps"
@@ -56,6 +73,8 @@ class Case:
         self.app = self.to / "Hemodock.app"
         folder = f"download/v{VERSION}/"
         server.files[name] = {folder + ZIP.name: data, folder + "checksums.txt": sums(data) if checksums is None else checksums}
+        if signature:
+            server.files[name][folder + "checksums.txt.sig"] = signature
 
     def fake(self, program, script):
         """Puts a stand-in for a program in front of the real one."""
@@ -69,10 +88,10 @@ class Case:
         (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": id}))
         (self.app / "old").write_text("old")
 
-    def run(self, *args, script=None):
+    def run(self, *args, script=None, more=None):
         env = {"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.dir), "TMPDIR": str(self.tmp),
                "HEMODOCK_FROM": f"http://127.0.0.1:{server.server_port}/{self.name}", "HEMODOCK_TO": str(self.to)}
-        r = subprocess.run(["sh", "-s", "--", *args], input=script or SCRIPT.read_bytes(), env=env, capture_output=True, timeout=60)
+        r = subprocess.run(["sh", "-s", "--", *args], input=script or with_key(), env=env | (more or {}), capture_output=True, timeout=60)
         self.said = (r.stdout + r.stderr).decode()
         assert not list(self.tmp.iterdir()), f"left behind: {list(self.tmp.iterdir())}"
         assert [p.name for p in self.to.iterdir()] in ([], ["Hemodock.app"]), list(self.to.iterdir())
@@ -200,7 +219,7 @@ def brings_the_old_one_back():
 
 
 def half_a_script_does_nothing():
-    text = SCRIPT.read_bytes()
+    text = with_key()
     for i, part in enumerate((0.3, 0.6, 0.9)):
         c = Case(f"half{i}")
         c.old()
@@ -216,18 +235,111 @@ def is_only_https_without_the_tests():
     assert re.search(rb'--proto "=https\$\{HEMODOCK_FROM:\+,http\}"', SCRIPT.read_bytes())
 
 
+def checks_the_signature():
+    ours, other = new_key("ours"), new_key("other")
+    script = with_key(ours)
+    c = Case("signed", signature=sign(sums(GOOD), ours))
+    c.old()
+    assert c.run(script=script, more={"HEMODOCK_SIGNED": "yes"}) == 0, c.said
+    c.works()
+    for name, signature in (("unsigned", None), ("other_key", sign(sums(GOOD), other)), ("other_sums", sign(sums(b"x"), ours)), ("other_purpose", sign(sums(GOOD), ours, "file")), ("nonsense", b"x")):
+        c = Case(name, signature=signature)
+        c.old()
+        c.refuses("isn't signed" if signature else "Couldn't download", script=script)
+    # What was signed for one version is no good for another.
+    c = Case("replayed", signature=sign(sums(GOOD), ours))
+    server.files["replayed"] = {k.replace(VERSION, "9.9.9"): v for k, v in server.files["replayed"].items()}
+    c.old()
+    c.refuses("damaged", "9.9.9", script=script)
+    # Hemodock itself never goes without.
+    c = Case("no_key")
+    c.old()
+    c.refuses("can't check whose", more={"HEMODOCK_SIGNED": "yes"})
+
+
+def updates_itself():
+    key = new_key("updates")
+
+    def put_key(app):
+        (app / "Contents/Resources/update/install.sh").write_bytes(with_key(key))
+        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
+
+    data = repacked(put_key)
+
+    def ask(c, *args, source=None):
+        work = c.dir / f"work{len(list(c.dir.iterdir()))}"
+        work.mkdir()
+        what, *rest = args
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(c.dir), "HEMODOCK_FROM": source or f"http://127.0.0.1:{server.server_port}/{c.name}"}
+        subprocess.run(["sh", c.app / "Contents/Resources/update/update.sh", what, work, *rest], env=env, check=True, timeout=10)
+        end = time.monotonic() + 40
+        while not (work / "done").exists():
+            assert time.monotonic() < end, "it took too long"
+            time.sleep(0.05)
+        return (work / "done").read_text() == "0\n", (work / "said").read_text().strip(), work
+
+    def there(name, **more):
+        c = Case(name, data, **more)
+        subprocess.run(["ditto", "-x", "-k", ZIP, c.to], check=True)
+        return c
+
+    c = there("update", signature=sign(sums(data), key))
+    # Without a key, it can only say that there's one.
+    assert ask(c, "look")[:2] == (True, f"{VERSION} no")
+    ok, said, _ = ask(c, "install", VERSION)
+    assert not ok and "can't replace itself" in said, said
+    put_key(c.app)
+    assert ask(c, "look")[:2] == (True, f"{VERSION} yes")
+    (c.app / "old").write_text("old")
+    ok, said, work = ask(c, "install", VERSION)
+    assert ok, said
+    assert (work / "total").read_text() == str(len(data)) and not (c.app / "old").exists() and [p.name for p in c.to.iterdir()] == ["Hemodock.app"]
+    c.works()
+    # With another name it would put the new one next to itself.
+    c.app.rename(c.to / "Mine.app")
+    c.app = c.to / "Mine.app"
+    assert ask(c, "look")[1].endswith(" no")
+
+    c = there("update_unsigned", signature=sign(sums(data), new_key("thief")))
+    put_key(c.app)
+    (c.app / "old").write_text("old")
+    ok, said, _ = ask(c, "install", VERSION)
+    assert not ok and "isn't signed" in said and (c.app / "old").exists(), said
+    ok, said, _ = ask(c, "look", source="http://127.0.0.1:9")
+    assert not ok and said == "GitHub can't be reached.", said
+    server.files["update_unsigned"] = {}
+    assert not ask(c, "look")[0]
+
+
+def links_the_docker_command():
+    c = Case("links")
+    subprocess.run(["ditto", "-x", "-k", ZIP, c.to], check=True)
+    link, usr = c.app / "Contents/Resources/docker/link", c.dir / "usr"
+    plugins = usr / "libexec/docker/cli-plugins"
+    (usr / "bin").mkdir(parents=True); plugins.mkdir(parents=True)
+    # Docker Desktop leaves dead links. Something that works stays.
+    (usr / "bin/docker").symlink_to("/nowhere/docker"); (plugins / "docker-buildx").write_text("mine")
+    go = lambda *a: subprocess.run([link, *a], env={"PATH": "/usr/bin:/bin", "LINK_TO": str(usr)}, capture_output=True, text=True, check=True).stdout
+    assert "stays as it is" in go()
+    for f in (usr / "bin/docker", plugins / "docker-compose"):
+        assert "ersion" in subprocess.run([f, "version"] if f.name != "docker" else [f, "--version"], capture_output=True, text=True, timeout=30).stdout
+    go("remove")
+    assert [p.name for p in plugins.iterdir()] == ["docker-buildx"] and not list((usr / "bin").iterdir())
+
+
 failed = 0
 tests = [installs, installs_a_version, updates, refuses_odd_versions, refuses_a_damaged_download, refuses_another_app,
          leaves_other_programs_alone, needs_the_right_mac, says_when_there_is_no_release, brings_the_old_one_back,
-         half_a_script_does_nothing, is_only_https_without_the_tests]
+         half_a_script_does_nothing, is_only_https_without_the_tests, checks_the_signature, updates_itself, links_the_docker_command]
 try:
-    for t in tests:
-        try:
-            t()
-            print("pass", t.__name__)
-        except Exception as e:
-            failed += 1
-            print("FAIL", t.__name__, type(e).__name__, e)
+    # Each has its own folder, so they don't get in each other's way.
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for t, f in [(t, pool.submit(t)) for t in tests]:
+            if e := f.exception():
+                failed += 1
+                print("FAIL", t.__name__, type(e).__name__, e)
+            else:
+                print("pass", t.__name__)
 finally:
     shutil.rmtree(ROOT)
 print(f"{len(tests) - failed} of {len(tests)} passed")

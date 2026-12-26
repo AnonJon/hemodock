@@ -309,3 +309,60 @@ priv fn wait_for_end(h: Home, stop: std.tasks.CancelToken) -> str
     }
     "The engine doesn't stop."
 }
+
+/// How often to tell the window what time it is. The Mac may sleep in between, so this is much shorter than the time between two looks.
+priv const HOUR_NS: u64 = 600_000_000_000
+
+/// How often to see how far `update.sh` is.
+priv const GLANCE_NS: u64 = 200_000_000
+
+/// Tells the window what time it is, and does one wish after another. Returns when `wishes` is closed and `stop` is cancelled.
+pub fn update(h: Home, wishes: std.sync.Channel<Wish>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if h.update == "" { return }
+    scope {
+        let clock = fork {
+            loop {
+                tell(box, bell, News.Hour { at: std.sys.Clock.wall().ns / 1_000_000_000 })
+                if stop.wait_timeout(HOUR_NS) { break }
+            }
+        }
+        while (try wishes.recv()) is .Ok(wish) {
+            let (went_well, said) = try { grant(h, wish, box, bell, stop)? } catch { e => (false, "That didn't work: ${std.text.show(e)}"), }
+            // The window closed, and the script finishes by itself.
+            if stop.is_cancelled() { break }
+            tell(box, bell, News.Wished { wish: wish.clone(), went_well, said })
+        }
+        std.tasks.Task.join_ok(move clock)
+    }
+}
+
+/// Lets `update.sh` do it, and waits until it's done. Returns whether it went well, and what it said.
+priv fn grant(h: Home, wish: Wish, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken) -> (bool, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let work = "${temporary()}/hemodock-update-${std.sys.Clock.now()}"
+    // Only the user can look into it, or change what's in there: 0o700.
+    std.sys.Fs.create_dir_mode(work, 448)?
+    let version = if wish is .Install { version: v } { v.clone() } else { "" }
+    if !runs("/bin/sh", ["${h.update}/update.sh", if version == "" { "look" } else { "install" }, work.clone(), version.clone()]) { return (false, "The update didn't start.") }
+    while !stop.wait_timeout(GLANCE_NS) {
+        if std.sys.Fs.exists("${work}/done")? {
+            return ((std.sys.Fs.read_text("${work}/done") ?? "") == "0\n", std.sys.Fs.read_text("${work}/said") ?? "")
+        }
+        // It takes its folder away in the end, for instance while the Mac slept.
+        if !std.sys.Fs.exists(work)? { return (false, "It isn't clear how that went. Open Hemodock again to see.") }
+        if version != "" { tell(box, bell, News.Got { done: arrived(work, version), of: (try std.text.parse_u64((std.sys.Fs.read_text("${work}/total") ?? "").trim())).ok() ?? 0 }) }
+    }
+    (false, "")
+}
+
+/// How much of the download is in `work`, in bytes.
+priv fn arrived(work: str, version: str) -> u64 needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(work) ?? [] {
+        if e.name.starts_with("hemodock.") && (try std.sys.Fs.stat("${work}/${e.name}/Hemodock_${version}_arm64.zip")) is .Ok(s) { return s.len }
+    }
+    0
+}
+
+/// Opens Hemodock again once this one is gone.
+pub fn reopen(h: Home) needs { std.sys.Process } { let _ = runs("/bin/sh", ["${h.update}/update.sh", "reopen"]) }

@@ -34,14 +34,19 @@ priv fn menu(m: Model, mut v: ui.View<Msg>) {
         }
         if is_slim && !m.is_slim() { v.row("wider", ui.Box { w: .Fill, justify: .Center }) { mut v => small("button", "sidebar.left", "Show the whole menu", Msg.ToggleMenu, mut v) } }
         section("docker", "Docker", is_slim, mut v)
-        goes_to(Place { key: "containers", icon: "shippingbox", name: "Containers", about: "" }, !m.is_on_disk && !m.shows_engine(), is_slim, Msg.ShowContainers, mut v)
+        goes_to(Place { key: "containers", icon: "shippingbox", name: "Containers", about: "" }, m.shows_containers(), is_slim, Msg.ShowContainers, mut v)
         let d = m.page.disk
         for (key, icon, kind, size) in [("images", "opticaldisc", hemodock.docker.Kind.Image, d.images), ("volumes", "externaldrive", .Volume, d.volumes), ("cache", "hammer", .BuildCache, d.cache)] {
             goes_to(Place { key: key.clone(), icon: icon.clone(), name: kind_title(kind), about: if m.page.has_looked { size_text(size) } else { "" } }, m.is_on_disk && m.page.kind == kind, is_slim, Msg.ShowDisk { kind }, mut v)
         }
+        let has_updates = m.update.folder != ""
+        if has_updates || !(m.power.room is .NoEngine) { section("general", "General", is_slim, mut v) }
         if !(m.power.room is .NoEngine) {
-            section("general", "General", is_slim, mut v)
             goes_to(Place { key: "engine", icon: "cpu", name: "Engine", about: if m.has_to_choose() { "choose one" } else if m.power.choice is .Ours { which(m.power) } else { "" } }, m.shows_engine(), is_slim, Msg.ShowEngine, mut v)
+        }
+        if has_updates {
+            let is_out = m.update.newest != ""
+            goes_to(Place { key: "update", icon: if is_out { "arrow.down.circle.fill" } else { "arrow.down.circle" }, name: "Updates", about: if m.update.is_installing() { "updating" } else if is_out { "${m.update.newest} is out" } else { "" } }, m.is_on_update, is_slim, Msg.ShowUpdate, mut v)
         }
     }
 }

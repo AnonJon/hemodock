@@ -1,12 +1,12 @@
 # Hemodock
 
-**Docker for your Mac, 13 times smaller than Docker Desktop and over 15 times faster at copying data.** It's free
+**Docker for your Mac, 8 times smaller than Docker Desktop and over 15 times faster at copying data.** It's free
 and open source, also at work, and needs no account. Written in [Blood](https://blood-lang.org).
 
 | | Hemodock | Docker Desktop | |
 |---|---|---|---|
-| Size on your Mac | **171 MB** | 2.2 GB | 13 times smaller |
-| Download | **105 MB** | 577 MB | 5.5 times smaller |
+| Size on your Mac | **272 MB** | 2.2 GB | 8 times smaller |
+| Download | **138 MB** | 577 MB | 4 times smaller |
 | Memory when nothing runs, asleep | **87 MB** | 560 MB | 6 times less |
 | Memory when nothing runs, awake | **0.6 GB** | 1.3 GB | half |
 | Copy from a container to the Mac | **4,880 MB/s** | 214 MB/s | 23 times faster |
@@ -31,8 +31,13 @@ On a Mac with an Apple chip (M1 or newer) and macOS 15 or newer, paste this in a
 curl -fsSL https://raw.githubusercontent.com/AnonJon/hemodock/main/install.sh | sh
 ```
 
-It downloads 105 MB, checks it and puts Hemodock in Applications, without asking for your password.
-It takes up 171 MB there. Run it again to update.
+It downloads 138 MB, checks it and puts Hemodock in Applications, without asking for your password.
+It takes up 272 MB there.
+
+**Updates** come from GitHub. Hemodock looks for a newer version when it opens and every 4 hours, and shows it in the
+menu. It only installs one when you say so, and only if it's signed with Hemodock's own key. If something goes wrong,
+the version you have stays. GitHub sees your internet address when Hemodock looks, as with any website. You can switch that
+off under Updates. Running the line above again updates it too.
 
 ## Which Docker
 
@@ -53,9 +58,12 @@ tried. Hemodock never starts it, stops it or changes its settings.
 Whichever you choose, the `docker` command goes on using the Docker that it used before. When you
 press “Connect”, it also knows Hemodock's engine by name: `docker --context hemodock ps`.
 
-**The `docker` command** comes along too, straight from Docker's own site. If your Mac has none yet, Hemodock
-shows the line that makes it work in every terminal. It doesn't have `docker compose` and `docker buildx`, which
-Docker offers separately.
+**The `docker` command** comes along too, with `docker compose` and `docker buildx`, straight from Docker. To use
+them in every terminal, paste this in one. It asks for your password, and leaves what's there already alone:
+
+```sh
+sudo /Applications/Hemodock.app/Contents/Resources/docker/link
+```
 
 In Hemodock's engine, a container's port is only open to this Mac. That's safer than Docker's own habit,
 which is to open it to the whole network. To let your phone or another computer in, ask for it:
@@ -68,7 +76,8 @@ tried that yet.
 
 To remove Hemodock, stop its engine under Engine, quit it, and delete it from Applications. What its
 containers, images and volumes hold goes when you delete `~/Library/Application Support/Hemodock`. If you
-use its `docker` command in every terminal, that ends too: `sudo rm /usr/local/bin/docker` takes away what's left.
+use its `docker` command in every terminal, undo that first:
+`sudo /Applications/Hemodock.app/Contents/Resources/docker/link remove`
 
 The app isn't signed with an Apple developer account. If you download the zip with a browser instead,
 macOS blocks it until you allow it in System Settings, under Privacy & Security.
@@ -157,15 +166,16 @@ tested on its own. The tests use a pretend Docker, never yours:
 blood test --release
 ```
 
-`mac/bundle.sh` packs the app with its engine, which has to be built before, and with the `docker` command, which
-`mac/docker.sh` downloads and checks. After that, `python3
-mac/install_test.py` tries `install.sh` on it, in a temporary folder. `python3
+`mac/bundle.sh` packs the app with its engine, which has to be built before, and with the `docker` tools, which
+`mac/docker.sh` downloads and checks. `mac/sources.py` collects the licences and the source code of what others wrote. After that, `python3
+mac/install_test.py` tries `install.sh` and the updates on it, in a temporary folder. `python3
 mac/engine_test.py` tries the app itself with its engine: it opens the window a few times, for some
 seconds each.
 
-To release a new version, change it in `docker/package.blood`, `app/package.blood` and `app/main.blood`, and build
-the engine with `engine/tools/make.sh VERSION`. GitHub's machines can't do that, since they can't run Linux
-inside themselves.
+To release a new version, change it in `docker/package.blood`, `app/package.blood` and `app/main.blood`, build
+the engine with `engine/tools/make.sh VERSION`, and commit and push that. Then `mac/release.sh draft` tests, signs and
+uploads it as a draft, and `mac/release.sh publish` gives it to everyone. That has to be done on a Mac with the key, since
+GitHub's machines can't run Linux inside themselves, and so can't build the engine. `mac/release.sh key` made the key, once.
 
 ## How it was measured
 
@@ -182,4 +192,6 @@ differences lightly.
 
 ## License
 
-MIT. The `docker` command in the app is Docker's, under the Apache License 2.0, with its license next to it.
+MIT. What others wrote in the app has its own licenses, which are in `Hemodock.app/Contents/Resources/licenses`. The
+[small Linux](engine) is from Alpine Linux, and the `docker` tools are Docker's. Several programs in there are under the GPL,
+so the source code of all of them is next to each release, as `Hemodock_VERSION_sources.tar`.
