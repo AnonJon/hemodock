@@ -11,7 +11,7 @@
 set -eu
 
 # The public half of the key that releases are signed with. `mac/release.sh key` puts it here.
-key=""
+key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKWcewAgmQFwpM7NuDKJtgCqM6qqA8sTltcxnZ5zRafY"
 
 say() { printf '%s\n' "$1"; }
 die() { printf '%s\n' "$1" >&2; exit 1; }

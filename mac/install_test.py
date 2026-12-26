@@ -260,7 +260,7 @@ def checks_the_signature():
 def updates_itself():
     key = new_key("updates")
 
-    def put_key(app):
+    def put_key(app, key=key):
         (app / "Contents/Resources/update/install.sh").write_bytes(with_key(key))
         subprocess.run(["codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
 
@@ -285,6 +285,7 @@ def updates_itself():
 
     c = there("update", signature=sign(sums(data), key))
     # Without a key, it can only say that there's one.
+    put_key(c.app, None)
     assert ask(c, "look")[:2] == (True, f"{VERSION} no")
     ok, said, _ = ask(c, "install", VERSION)
     assert not ok and "can't replace itself" in said, said

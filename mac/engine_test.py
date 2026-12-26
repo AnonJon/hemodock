@@ -15,8 +15,9 @@ SOCK = str(DATA / "run/docker.sock")
 # Does what the Dock's Quit does.
 QUIT = """#import <AppKit/AppKit.h>
 int main(int n, char **a) {
-  NSRunningApplication *x = [NSRunningApplication runningApplicationWithProcessIdentifier:atoi(a[1])];
   for (int i = 0; i < 200; i++) {
+    // Asked again each time, because a Mac that's busy may not know the app yet.
+    NSRunningApplication *x = [NSRunningApplication runningApplicationWithProcessIdentifier:atoi(a[1])];
     if (x.isFinishedLaunching && [x terminate]) return 0;
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   }
