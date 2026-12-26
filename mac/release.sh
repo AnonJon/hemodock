@@ -5,6 +5,9 @@
 #   mac/release.sh draft       # builds, tests and signs the version in app/package.blood, and leaves it on GitHub as a draft
 #   mac/release.sh publish     # makes that draft the newest version, for everyone
 #
+# For a new version, first change it in docker/package.blood, app/package.blood and app/main.blood, build the engine with
+# engine/tools/make.sh VERSION, and commit and push that.
+#
 # The key stays on this Mac, in ~/.config/hemodock/release-key, or where HEMODOCK_KEY says. Whoever has it can sign updates that every Hemodock
 # trusts, and without it nobody can. So keep a copy somewhere safe, and never in Git.
 set -eu

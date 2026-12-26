@@ -1,4 +1,9 @@
-# Hemodock
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="Hemodock" width="360">
+  </picture>
+</p>
 
 **Docker for your Mac, 8 times smaller than Docker Desktop and over 15 times faster at copying data.** It's free
 and open source, also at work, and needs no account. Written in [Blood](https://blood-lang.org).
@@ -14,7 +19,7 @@ and open source, also at work, and needs no account. Written in [Blood](https://
 | Start and remove a container | **0.07 s** | 0.13 s | twice as fast |
 | First container after sleep | **1.1 s** | 2.0 s | 1.9 times faster |
 
-Heavy work inside a container and writing to its disk are about as fast in both. [How this was measured](#how-it-was-measured)
+Heavy work inside a container and writing to its disk are about as fast in both.
 
 **This is an early version.** It has only run on one Mac so far, so keep a copy of any data you can't lose.
 [What hasn't been tested yet](#not-tested-yet)
@@ -155,40 +160,6 @@ in another folder than usual.
 
 It looks for Docker where OrbStack, Docker Desktop and Colima put it. Set `DOCKER_HOST` to use another
 one. That only works for a Docker on this computer (`unix://...`).
-
-## Work on it
-
-`docker` talks to Docker and knows nothing about windows. Only [`act.blood`](docker/act.blood) and
-[`shell.blood`](docker/shell.blood) in it change anything. `app` is the window. The terminal in it is Blood's own, `ui.terminal`. [`engine`](engine) is the small Linux with Docker in it, and is built and
-tested on its own. The tests use a pretend Docker, never yours:
-
-```sh
-blood test --release
-```
-
-`mac/bundle.sh` packs the app with its engine, which has to be built before, and with the `docker` tools, which
-`mac/docker.sh` downloads and checks. `mac/sources.py` collects the licences and the source code of what others wrote. After that, `python3
-mac/install_test.py` tries `install.sh` and the updates on it, in a temporary folder. `python3
-mac/engine_test.py` tries the app itself with its engine: it opens the window a few times, for some
-seconds each.
-
-To release a new version, change it in `docker/package.blood`, `app/package.blood` and `app/main.blood`, build
-the engine with `engine/tools/make.sh VERSION`, and commit and push that. Then `mac/release.sh draft` tests, signs and
-uploads it as a draft, and `mac/release.sh publish` gives it to everyone. That has to be done on a Mac with the key, since
-GitHub's machines can't run Linux inside themselves, and so can't build the engine. `mac/release.sh key` made the key, once.
-
-## How it was measured
-
-On one MacBook Pro with an M1 Pro and 16 GB of memory: Docker Desktop 4.103.0 with its normal settings on 24 December
-2026, and Hemodock 0.1.0 on macOS 27 a day later. The Mac was busy and short of memory both times, so take small
-differences lightly.
-
-- **Speed:** the middle one of several rounds. Copying means 1 GB through a port at `localhost`.
-- **Memory:** both with their window open. Of Hemodock's 87 MB asleep, 77 MB are the window. Docker Desktop's memory and
-  its time after sleep are from single measurements.
-- **Not compared yet:** files in the Mac's folders, Intel containers and battery use.
-- **What Docker Desktop has and Hemodock doesn't:** Kubernetes, extensions, support
-  for companies, and versions for Windows and Linux, for example.
 
 ## License
 
