@@ -20,7 +20,7 @@ pub fn steps(p: Power) -> Vec<Errand> {
 priv fn step_words(e: Errand, p: Power) -> (str, str) {
     match e {
         .Copy { what } => (match what {
-            .Install => "Install the docker command. With Homebrew, paste this in a terminal:",
+            .Install => if command_text(what, p.packed).starts_with("brew") { "Install the docker command. With Homebrew, paste this in a terminal:" } else { "Hemodock brings the docker command along. To use it in every terminal, paste this in one. It asks for your password:" },
             _ => "Start a small web server. Paste this in a terminal:",
         }, if p.copied == .Some(what) { "Copied" } else { "Copy" }),
         _ => (if p.context != "" { p.context.clone() } else { "Let the docker command find Hemodock's engine. It goes on using the Docker that it uses now." }, "Connect"),
@@ -46,7 +46,7 @@ priv fn first_page(m: Model, mut v: ui.View<Msg>) {
                     v.col("step", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                         v.text_box("what", what, .Fill, .Hug, text)
                         v.row("line", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                            if all[i] is .Copy { what: c } { code("code", command_text(c), mut v) }
+                            if all[i] is .Copy { what: c } { code("code", command_text(c, p.packed), mut v) }
                             v.button_styled("do", does, plain, Msg.Run { errand: all[i] })
                         }
                     }

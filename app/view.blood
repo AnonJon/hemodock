@@ -16,7 +16,7 @@ priv const GREY: u32 = 0x6b5d62
 priv const TITLE_BAR: f32 = 38.0
 
 /// How wide a letter of the log is, in points.
-priv const LETTER: f32 = 7.23
+pub const LETTER: f32 = 7.23
 
 priv fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
 
@@ -98,7 +98,9 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 102 }, command, Msg.FindKey)
     // What other Mac apps use for this: control, command and S.
     v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods { cmd: true, ctrl: true }, Msg.ToggleMenu)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapeKey)
+    // The question takes the keys away from the terminal that asks it.
+    if m.asks_to_paste() { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.AnswerPaste { goes_on: true }) }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if m.asks_to_paste() { Msg.AnswerPaste { goes_on: false } } else { Msg.EscapeKey })
     v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Step { by: -1 })
     v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Step { by: 1 })
     v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.Page { by: -1.0 })
@@ -152,6 +154,7 @@ priv fn window(m: Model, mut v: ui.View<Msg>) {
                 match m.tab {
                     .Info => info(m, c, mut v),
                     .Stats => stats(m, c, mut v),
+                    .Terminal => shell_page(m, c, mut v),
                     .Logs => {
                         body(m, mut v)
                         if m.open is .Some(line) { detail(line, mut v) }
@@ -199,6 +202,7 @@ priv fn head(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
             v.text("name", cut(c.name, 40), title)
             v.spacer("push", .Fill, .Fixed(0.0))
             if m.doing_to(c.id) is .Some(a) { v.text("doing", words_for(a).1, quiet) }
+            if m.can_open_shell(c) { v.button_styled("terminal", "Terminal ↗", plain, Msg.OpenShell { id: c.id.clone() }) }
             for a in m.actions(c.id) {
                 let (label, _) = words_for(a)
                 v.button_styled(label, label, if a is .Delete { danger } else { plain }, Msg.Do { id: c.id.clone(), action: a })
@@ -222,10 +226,10 @@ priv fn head(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
 priv fn tabs(open: Tab, mut v: ui.View<Msg>) {
     let frame = v.style(ui.Style { bg: ink(PANEL), border: ink(EDGE), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(3.0) })
     v.row("tabs", ui.Box { style: frame, w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center }) { mut v =>
-        for (tab, name) in [(Tab.Info, "Info"), (Tab.Stats, "Stats"), (Tab.Logs, "Logs")] {
+        for (tab, name, wide) in [(Tab.Info, "Info", 52.0f32), (Tab.Stats, "Stats", 52.0), (Tab.Logs, "Logs", 52.0), (Tab.Terminal, "Terminal", 74.0)] {
             let is_open = tab == open
             let one = v.style(ui.Style { bg: ink(if is_open { 0x45333a } else { PANEL }), hover_bg: ink(if is_open { 0x45333a } else { 0x261c20 }), radius: 5.5 })
-            v.row(name, ui.Box { style: one, w: .Fixed(58.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+            v.row(name, ui.Box { style: one, w: .Fixed(wide), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(Msg.ShowTab { tab })
                 v.describe(if is_open { ui.SELECTED } else { 0 }, name)
                 v.text("name", name, v.style(words(if is_open { TEXT } else { QUIET }, 12.0, ui.FACE_MEDIUM)))

@@ -41,6 +41,8 @@ priv fn next(box: std.sync.Channel<hemodock.News>) -> str {
         .Ok(.LogEnded { job, why }) => "job ${job} ended${why}",
         .Ok(.Uses { all, .. }) => "uses ${hemodock.cpu_text(all[0].cpu)}",
         .Ok(.NotOpened { id, why }) => "${id} not opened: ${why}",
+        .Ok(.Shell { number, news: .Said(bytes) }) => "shell ${number} says ${std.text.from_utf8_lossy(bytes.view_of())}",
+        .Ok(.Shell { number, news: .Ended { code, why } }) => "shell ${number} ended with ${code}${why}",
         .Ok(.Done { id, why }) => "done with ${id}${why}",
         .Ok(.OnDisk(d)) => "disk with ${d.things.len()}",
         .Ok(.NoDisk { why }) => why.clone(),
@@ -263,11 +265,35 @@ test "a link that nothing can open is reported" {
         defer std.sync.Channel.release(move links)
         scope {
             let stop = std.tasks.scope_token()
-            let opener = fork { hemodock.open_links(links, box, bell, stop) }
-            let _ = links.try_send(hemodock.Link { id: "a", url: "hemodock-no-such-thing://x" })
+            let opener = fork { hemodock.open_links([], "", links, box, bell, stop) }
+            let _ = links.try_send(hemodock.Link { id: "a", goal: .Page { url: "hemodock-no-such-thing://x" } })
             assert next(box) == "a not opened: The browser didn't open hemodock-no-such-thing://x."
             links.close()
             std.tasks.Task.join_ok(move opener)
+        }
+    }
+}
+
+test "a shell that can't be opened says why, and makes room for the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close(move ear) ?? () }
+        defer { std.sys.Net.close(move bell) ?? () }
+        let box = std.sync.Channel.new<hemodock.News>(4)
+        defer std.sync.Channel.release(move box)
+        let inboxes: Vec<std.sync.Channel<hemodock.docker.Wire>> = [std.sync.Channel.new<hemodock.docker.Wire>(0) for _ in 0..2]
+        defer { for i in move inboxes { std.sync.Channel.release(move i) } }
+        scope {
+            let stop = std.tasks.scope_token()
+            let shells = fork { hemodock.run_shells(["/tmp/hemodock-nothing-here.sock"], inboxes, box, bell, stop) }
+            for shell in 1..3u64 {
+                // Meant for one that's gone.
+                let _ = inboxes[1].try_send(hemodock.docker.Wire { shell: 9, talk: .Fit { rows: 1, columns: 1 } })
+                let _ = inboxes[1].try_send(hemodock.docker.Wire { shell, talk: .Open(hemodock.docker.Wanted { shell, id: "a", mark: "m", rows: 24, columns: 80 }) })
+                assert next(box) == "shell ${shell} ended with 0Docker isn't running. Start OrbStack, Docker Desktop or Colima."
+            }
+            for i in inboxes { i.close() }
+            std.tasks.Task.join_ok(move shells)
         }
     }
 }

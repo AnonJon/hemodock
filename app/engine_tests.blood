@@ -106,6 +106,13 @@ test "the engine is next to the program, unless someone says otherwise" {
         assert hemodock.home("/A/B.app/Contents/MacOS/hemodock", "/u", hemodock.Home {}) == hemodock.Home { engine: "", data: "/u/Library/Application Support/Hemodock" }
         assert hemodock.home("/A/hemodock", "/u", hemodock.Home { engine: "/x", data: "/d" }) == hemodock.Home { engine: "/x", data: "/d" }
         assert hemodock.home("", "", hemodock.Home { engine: "/y" }).engine == ""
+        std.sys.Fs.make_dir_all("/A/B.app/Contents/Resources/docker")?
+        std.sys.write_text("/A/B.app/Contents/Resources/docker/docker", "")?
+        assert hemodock.home("/A/B.app/Contents/MacOS/hemodock", "/u", hemodock.Home {}).docker == "/A/B.app/Contents/Resources/docker/docker"
+        assert hemodock.find_command("/u") == ""
+        std.sys.Fs.make_dir_all("/u/.docker/bin")?
+        std.sys.write_text("/u/.docker/bin/docker", "")?
+        assert hemodock.find_command("/u") == "/u/.docker/bin/docker"
     }
 }
 

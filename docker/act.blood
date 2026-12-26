@@ -1,4 +1,4 @@
-/// Changes what Docker has. This is the only file that does.
+/// Changes what Docker has. Only this file and `shell.blood` do.
 namespace hemodock.docker
 
 /// What can be done to a container.
@@ -96,9 +96,18 @@ priv fn change(places: Vec<str>, how: How, path: str, stop: std.tasks.CancelToke
     let asked = match how {
         .Post => http.ClientRequest.post(url),
         .Delete => http.ClientRequest.delete(url),
-    }.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: PATIENCE_MS, total_ms: PATIENCE_MS, idle_ms: PATIENCE_MS })
+    }
+    let (status, body) = ask(places, move asked, PATIENCE_MS, stop)?
+    // 304 means that it was already so.
+    if status != 304 && (status < 200 || status > 299) { fail refusal(status, body) }
+}
+
+/// Sends `request`, and returns the whole answer.
+priv fn ask(places: Vec<str>, move request: http.ClientRequest, patience_ms: u64, stop: std.tasks.CancelToken) -> (u16, Vec<u8>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let asked = request.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: patience_ms, total_ms: patience_ms, idle_ms: patience_ms })
     let fd = dial(places)?
-    let (status, body) = try {
+    try {
         provide { http.TlsNone } {
             let s = http.HttpStream.open_fd_with_cancel(move fd, asked, limits(.Some(MAX_ANSWER)), stop)?
             defer http.HttpStream.close(move s)
@@ -106,6 +115,4 @@ priv fn change(places: Vec<str>, how: How, path: str, stop: std.tasks.CancelToke
             (status, s.read_all_bytes_with_cancel(stop)?)
         }
     } catch { e => fail lost(e), }
-    // 304 means that it was already so.
-    if status != 304 && (status < 200 || status > 299) { fail refusal(status, body) }
 }

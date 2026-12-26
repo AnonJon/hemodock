@@ -1,0 +1,49 @@
+/// Draws the Terminal tab.
+namespace hemodock
+
+/// Why no shell can be opened in a container that's in this state, and what to do about it.
+priv fn no_shell(s: hemodock.docker.State) -> (str, str) {
+    match s {
+        .Running => ("No shell is open here", ""),
+        .Paused => ("This container is paused", "Resume it to open a shell in it."),
+        .Restarting => ("This container is restarting", "A shell can be opened in it once it runs."),
+        .Dead | .Unknown => ("No shell can be opened here", "The container doesn't run."),
+        .Created | .Exited => ("This container isn't running", "Start it to open a shell in it."),
+    }
+}
+
+priv fn shell_page(m: Model, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    let .Some(at) = m.shown_shell() else {
+        let (title, hint) = no_shell(c.state)
+        let big = v.style(words(TEXT, 15.0, ui.FACE_SEMIBOLD))
+        let small = v.style(words(QUIET, 13.0, ui.FACE_REGULAR))
+        let plain = v.style(button(TEXT))
+        v.col("no_shell", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("title", title, big)
+            if hint != "" { v.text("hint", hint, small) } else { v.button_styled("open", "Open a shell", plain, Msg.OpenHere) }
+        }
+        return
+    }
+    let number = m.shells[at].number
+    let area = v.style(ui.Style { clip_children: true })
+    v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("terminal", ui.Box { style: area, w: .Fill, h: .Fill }) { mut v => ui.terminal.view_pane(m.shells[at].pane, mut v) }
+        v.on_input { move e => match e.kind {
+            .Key { key, .. } => if is_for_window(key, e.mods) { .Pass } else { .Send(Msg.ToShell { number, event: move e }) },
+            .KeyUp { .. } | .Mods | .Leave => .Pass,
+            _ => .Send(Msg.ToShell { number, event: move e }),
+        } }
+        if m.shells[at].state is .Ended { over(m.shells[at], c, mut v) }
+    }
+}
+
+/// The bar under a shell that has ended.
+priv fn over(s: Shell, c: hemodock.docker.Container, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: ink(PANEL), pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true } })
+    let quiet = v.style(words(QUIET, 11.0, ui.FACE_REGULAR))
+    let link = v.style(words(RED, 11.0, ui.FACE_SEMIBOLD))
+    v.row("over", ui.Box { style: bar, w: .Fill, h: .Fixed(FOOT), gap: 14.0, align: .Center }) { mut v =>
+        v.text("why", if s.why != "" { cut(s.why, 90) } else { "This shell has ended." }, quiet)
+        if c.state is .Running { v.button_styled("again", "Open a new one ⏎", link, Msg.OpenHere) }
+    }
+}

@@ -5,3 +5,5 @@
 /hemodock
 # What mac/bundle.sh makes.
 /dist/
+# What mac/docker.sh downloads.
+/mac/cache/

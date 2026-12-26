@@ -1,4 +1,4 @@
-/// `hemodock.docker`: talks to Docker on this computer. Only `act.blood` in it changes anything.
+/// `hemodock.docker`: talks to Docker on this computer. Only `act.blood` and `shell.blood` in it change anything.
 Package {
     name: "hemodock.docker"
     version: "0.1.0"

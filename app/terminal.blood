@@ -1,0 +1,292 @@
+/// The shells that the Terminal tab shows. Their screens are drawn by Blood's own terminal, `ui.terminal`.
+namespace hemodock
+
+/// How many shells can be open at the same time.
+pub const SHELLS: u64 = 8
+
+/// How much of what scrolled away can still be read.
+priv const LINES_BACK: u64 = 10_000
+
+/// The size of a letter, in points. How wide it is depends on the font, so the window measures that.
+priv const LETTER_SIZE: f32 = 12.0
+priv const LETTER_HEIGHT: f32 = 17.0
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShellState { Opening, Open, Ended }
+
+/// A shell in a container.
+pub struct Shell {
+    number: u64
+    /// The container.
+    id: str
+    /// Who runs it, below `SHELLS`.
+    hand: u64
+    /// A word that finds it in the container.
+    mark: str
+    state: ShellState = .Opening
+    /// Why it ended, when there's more to say than that.
+    why: str = ""
+    /// What was typed so far, in keys.
+    keys: u64 = 0
+    pane: ui.terminal.PaneState
+    /// What the wheel has turned, but not yet a whole line.
+    wheel: f32 = 0.0
+}
+
+/// Something for the one who runs a shell.
+pub struct Sent {
+    hand: u64
+    wire: hemodock.docker.Wire
+}
+
+priv fn metrics(m: Model) -> ui.terminal.CellMetrics {
+    ui.terminal.CellMetrics { cell_w: m.letter, cell_h: LETTER_HEIGHT, ascent: 11.1, descent: 2.8, pad_x: 16.0, pad_y: 4.0, scale_factor: 2.0 }
+}
+
+priv fn srgb(rgb: u32) -> ui.terminal.Srgb { ui.terminal.Srgb { r: (rgb >> 16 & 0xff).to_u8(), g: (rgb >> 8 & 0xff).to_u8(), b: (rgb & 0xff).to_u8() } }
+
+/// The colours of the window.
+priv fn colours() -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: srgb(TEXT), bg: srgb(BACK), cursor: srgb(TEXT), cursor_text: srgb(BACK), selection_bg: srgb(0x7a3a48), selection_alpha: 0.6
+        match_bg: srgb(0x5a4420), active_match_bg: srgb(0x9a7020), link_color: srgb(0x7fb4ff)
+        ansi: [
+            srgb(0x2a2024), srgb(RED), srgb(GREEN), srgb(AMBER), srgb(0x5b9df0), srgb(0xc678dd), srgb(0x4fb8c4), srgb(0xc9bcc0),
+            srgb(GREY), srgb(0xff7285), srgb(0x7ddeac), srgb(0xffca78), srgb(0x8abcff), srgb(0xdc9bf0), srgb(0x7fd8e2), srgb(0xffffff),
+        ]
+    }
+}
+
+/// How large the screen of a shell is.
+priv fn Model.screen(m: Model, state: ShellState) -> (f32, f32) {
+    (m.main_width(), std.num.max(0.0, m.height - HEAD - if state is .Ended { FOOT } else { 0.0 }))
+}
+
+/// Where the shell of container `id` is among all shells. There's at most one.
+pub fn Model.shell_at(m: Model, id: str) -> Option<u64> { position(m.shells) { s => s.id == id } }
+
+priv fn position(all: Vec<Shell>, is_it: |Shell| -> bool) -> Option<u64> {
+    for i in 0..all.len() { if is_it(all[i]) { return .Some(i) } }
+    .None
+}
+
+/// The shell on screen.
+pub fn Model.shown_shell(m: Model) -> Option<u64> {
+    if !(m.tab is .Terminal) || m.is_on_disk || m.shows_engine() || m.container() is .None { return .None }
+    m.shell_at(m.picked)
+}
+
+/// Shells that need to be told when the window closes.
+pub fn Model.open_shells(m: Model) -> Vec<Shell> { [s.clone() for s in m.shells if !(s.state is .Ended)] }
+
+/// Opens a shell in the picked container, unless it has one.
+pub fn Model.open_shell(mut m: Model) {
+    let .Some(c) = m.container() else { return }
+    if !(c.state is .Running) { return }
+    if m.shell_at(c.id) is .Some(at) {
+        if !(m.shells[at].state is .Ended) { return }
+        let _ = (try m.shells.remove(at)).ok()
+    }
+    let hand: u64 = 0
+    while hand < SHELLS && m.shells.find({ s => s.hand == hand && !(s.state is .Ended) }) is .Some(_) { hand += 1 }
+    if hand == SHELLS {
+        m.refuse(c.id, "${SHELLS} shells are open already. Type exit in one of them first.")
+        return
+    }
+    m.last_shell += 1
+    let (width, height) = m.screen(.Opening)
+    let cells = metrics(m)
+    let size = cells.grid_for(width, height)
+    let pane = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, .Dark, LINES_BACK, .MacOs)
+    pane.set_custom_theme(colours(), .Dark)
+    pane.set_metrics(cells, LETTER_SIZE)
+    pane.bold_face = ui.FACE_USER
+    let s = Shell { number: m.last_shell, id: c.id.clone(), hand, mark: "${m.at_ns}-${m.last_shell}", pane: move pane }
+    m.sent.push(Sent { hand, wire: hemodock.docker.Wire { shell: s.number, talk: .Open(hemodock.docker.Wanted { shell: s.number, id: c.id.clone(), mark: s.mark.clone(), rows: size.rows, columns: size.cols }) } })
+    m.shells.push(move s)
+}
+
+/// The next thing for those who run shells, until there's nothing left.
+pub fn Model.take_sent(mut m: Model) -> Option<Sent> { (try m.sent.remove(0)).ok() }
+
+pub fn Model.take_copied(mut m: Model) -> Option<str> {
+    let text = m.copied.clone()
+    m.copied = .None
+    text
+}
+
+/// Whether someone wants to paste. Asking takes the wish away.
+pub fn Model.take_paste(mut m: Model) -> bool {
+    let is_wanted = m.wants_paste
+    m.wants_paste = false
+    is_wanted
+}
+
+/// Does what the screen of shell `at` asks for. Only what a person does may touch the clipboard or the browser, never what a container writes.
+priv fn Model.obey(mut m: Model, at: u64, all: Vec<ui.terminal.PaneAction>, is_person: bool) {
+    let (number, hand, id) = (m.shells[at].number, m.shells[at].hand, m.shells[at].id.clone())
+    if m.shells[at].state is .Ended && !is_person { return }
+    for a in all {
+        match a {
+            .SendBytes(bytes) => if !(m.shells[at].state is .Ended) { m.sent.push(Sent { hand, wire: hemodock.docker.Wire { shell: number, talk: .Type(bytes.clone()) } }) },
+            .ResizePty { size, .. } => if !(m.shells[at].state is .Ended) { m.sent.push(Sent { hand, wire: hemodock.docker.Wire { shell: number, talk: .Fit { rows: size.rows, columns: size.cols } } }) },
+            .CopyText(text) => if is_person { m.copied = .Some(text.clone()) },
+            .RequestPaste => if is_person { m.wants_paste = true },
+            .OpenLink(.Url(url)) => if is_person && is_page(url) { m.link = .Some(Link { id: id.clone(), goal: .Page { url: url.clone() } }) },
+            _ => (),
+        }
+    }
+}
+
+/// Files and other programs stay closed: whatever runs in the container chose the link.
+pub fn is_page(url: str) -> bool {
+    let is_plain = url.len() < 2_000
+    for i in 0..url.len() { if url.byte(i) <= 32 || url.byte(i) == 127 { is_plain = false } }
+    is_plain && (url.starts_with("https://") || url.starts_with("http://"))
+}
+
+/// Something happened to the screen of shell `number`.
+pub fn Model.touch(mut m: Model, number: u64, e: ui.InputEvent) {
+    let .Some(at) = position(m.shells, { s => s.number == number }) else { return }
+    if m.shells[at].state is .Ended && e.kind is .Key { key: .Enter, .. } {
+        m.open_shell()
+        return
+    }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let .Some(input) = m.shells[at].read(e) else { return }
+    if e.kind is .Key { .. } | .Text { .. } { m.shells[at].keys += 1 }
+    m.shells[at].pane.handle_input(input, m.at_ns, mut actions)
+    m.obey(at, actions, true)
+}
+
+/// Pastes `text` into the shell on screen. When it could do harm, its screen asks first.
+pub fn Model.paste(mut m: Model, text: str) {
+    let .Some(at) = m.shown_shell() else { return }
+    if text == "" { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    m.shells[at].pane.handle_input(.Paste(text.clone()), m.at_ns, mut actions)
+    m.obey(at, actions, true)
+    m.settle()
+}
+
+/// The shell on screen asks whether to paste.
+pub fn Model.asks_to_paste(m: Model) -> bool { m.shown_shell() is .Some(at) && m.shells[at].pane.overlay is .SafePaste(_) }
+
+pub fn Model.answer_paste(mut m: Model, goes_on: bool) {
+    let .Some(at) = m.shown_shell() else { return }
+    if !m.asks_to_paste() { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    if goes_on { m.shells[at].pane.confirm_paste(mut actions) } else { m.shells[at].pane.cancel_overlay() }
+    m.obey(at, actions, true)
+}
+
+pub fn Model.hear_shell(mut m: Model, number: u64, news: ShellNews) {
+    let .Some(at) = position(m.shells, { s => s.number == number }) else { return }
+    match news {
+        .Said(bytes) => {
+            m.shells[at].state = .Open
+            let actions: Vec<ui.terminal.PaneAction> = []
+            m.shells[at].pane.feed_deferred(bytes.view_of(), m.at_ns, mut actions)
+            m.obey(at, actions, false)
+        },
+        .Ended { code, why } => {
+            // 126 and 127 are what's left of a program that can't be run. After that nobody types anything.
+            let is_missing = (code == 126 || code == 127) && m.shells[at].keys == 0
+            m.shells[at].state = .Ended
+            m.shells[at].why = if is_missing { "No shell opened. Some containers come without one." } else { why.clone() }
+        },
+    }
+}
+
+/// Lets the screens follow the window, and shows what the last news brought.
+pub fn Model.settle(mut m: Model) {
+    // One that has ended in a container that's gone can't be reached any more.
+    let there: Vec<str> = [c.id.clone() for c in m.containers]
+    m.shells.retain { s => !(s.state is .Ended) || there.contains(s.id) }
+    let .Some(at) = m.shown_shell() else { return }
+    let (width, height) = m.screen(m.shells[at].state)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    if m.shells[at].pane.metrics.cell_w != m.letter { m.shells[at].pane.set_metrics(metrics(m), LETTER_SIZE) }
+    let size = metrics(m).grid_for(width, height)
+    // Asking again and again would put it off forever.
+    if size != (m.shells[at].pane.pending_resize ?? m.shells[at].pane.term.size()) { m.shells[at].pane.handle_input(.Resize { width_pt: width, height_pt: height }, m.at_ns, mut actions) }
+    m.shells[at].pane.flush_snapshot()
+    m.obey(at, actions, false)
+}
+
+/// When the shell on screen wants to do something by itself, such as let its cursor blink.
+pub fn Model.next_tick(m: Model) -> Option<u64> {
+    let .Some(at) = m.shown_shell() else { return .None }
+    m.shells[at].pane.next_tick_deadline_ns(m.at_ns)
+}
+
+pub fn Model.tick(mut m: Model) {
+    let .Some(at) = m.shown_shell() else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    m.shells[at].pane.tick(m.at_ns, mut actions)
+    m.obey(at, actions, false)
+}
+
+/// What a key, the mouse or the wheel means to a terminal.
+priv fn Shell.read(mut s: Shell, e: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let mods = vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: e.mods.ctrl, super_key: e.mods.cmd }
+    let (col, row) = s.pane.metrics.hit_cell(e.x, e.y, s.pane.term.size())
+    match e.kind {
+        .Down { button, clicks } => .Some(.PointerDown { button: mouse(button), col, row, x_pt: e.x, y_pt: e.y, clicks: if clicks % 3 == 1 { .Single } else if clicks % 3 == 2 { .Double } else { .Triple }, mods }),
+        .Up { button } => .Some(.PointerUp { button: mouse(button), col, row, x_pt: e.x, y_pt: e.y, mods }),
+        .Cancel => .Some(.PointerUp { button: .Left, col, row, x_pt: e.x, y_pt: e.y, mods }),
+        .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods }),
+        .Wheel { dy, .. } => {
+            s.wheel -= dy / LETTER_HEIGHT
+            let lines = s.wheel.to_i64()
+            s.wheel -= lines.to_f32()
+            if lines == 0 { .None } else { .Some(.Scroll { delta_lines: lines, mods, col, row, x_pt: e.x, y_pt: e.y }) }
+        },
+        .Key { key, repeat } => key_input(key, mods, repeat),
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false }),
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret }),
+        .Focus => .Some(.Focus(true)),
+        .Blur => .Some(.Focus(false)),
+        _ => .None,
+    }
+}
+
+priv fn mouse(b: ui.Button) -> vt.MouseButton { match b { .Left => .Left, .Right => .Right, .Middle => .Middle } }
+
+/// Whether the window's own shortcuts get this key, instead of the shell.
+pub fn is_for_window(key: ui.KeyIn, mods: ui.Mods) -> bool { mods.cmd && !(mods.shift == false && mods.ctrl == false && mods.opt == false && key is .Char { ch: 99 | 102 | 118 }) }
+
+/// Letters by themselves come as text, so they mean nothing here.
+priv fn key_input(key: ui.KeyIn, mods: vt.KeyMods, repeat: bool) -> Option<ui.terminal.PaneInput> {
+    if mods.super_key {
+        return match key {
+            .Char { ch: 99 } => .Some(.Copy),
+            .Char { ch: 102 } => .Some(.OpenFind),
+            .Char { ch: 118 } => .Some(.Paste("")),
+            _ => .None,
+        }
+    }
+    let named: vt.Key = match key {
+        .Char { ch } => {
+            if !mods.ctrl { return .None }
+            vt.Key.Char(ch)
+        },
+        .Tab => .Tab,
+        .Enter => .Enter,
+        .Escape => .Escape,
+        .Backspace => .Backspace,
+        .Space => .Char(32),
+        .Delete => .Delete,
+        .Home => .Home,
+        .End => .End,
+        .PageUp => .PageUp,
+        .PageDown => .PageDown,
+        .Left => .Left,
+        .Right => .Right,
+        .Up => .Up,
+        .Down => .Down,
+        .F { n } => .F(n),
+        _ => { return .None },
+    }
+    .Some(.Key(vt.KeyEvent { key: named, mods, action: if repeat { .Repeat } else { .Press } }))
+}

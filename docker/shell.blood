@@ -1,0 +1,252 @@
+/// Runs a shell in a container, and carries what's typed and what it says. Besides `act.blood`, this is the only file that asks Docker
+/// for more than to look: it starts a program in the container, and ends it.
+namespace hemodock.docker
+
+/// A shell to run in container `id`.
+@derive(std.Eq, std.Show)
+pub struct Wanted {
+    /// The number by which its own `Wire`s are known.
+    shell: u64
+    id: str
+    /// A word that no other shell has, to find it again when it has to end.
+    mark: str
+    rows: u64
+    columns: u64
+}
+
+/// Something for a shell, or for whoever runs it.
+pub struct Wire {
+    shell: u64
+    talk: Talk
+}
+
+pub enum Talk {
+    /// Runs it.
+    Open(Wanted)
+    Type(std.bytes.Bytes)
+    /// The screen has another size now.
+    Fit { rows: u64, columns: u64 }
+    /// It has ended, so nobody has to wait for what's typed any longer.
+    Over
+}
+
+/// How it ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum End {
+    /// The shell did, by itself.
+    Left { code: i64 }
+    /// `inbox` was closed, so it still runs: `hang_up` ends it.
+    HungUp
+}
+
+/// Bash when it's there, or else the shell that every container with one has.
+priv const FIND_SHELL: str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
+
+/// How much of what a shell says is passed on at once.
+priv const MOUTHFUL: u64 = 64 * 1024
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawExec {
+    attach_stdin: bool
+    attach_stdout: bool
+    attach_stderr: bool
+    tty: bool
+    env: Vec<str>
+    cmd: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawId { id: str = "" }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RawEnd { exit_code: Option<i64> = .None }
+
+/// Runs a shell until it ends or `inbox` is closed. Everything in `inbox` that isn't for this shell is thrown away. `said` gets what the
+/// shell says, and nothing at all before the shell is there.
+pub fn talk(places: Vec<str>, w: Wanted, inbox: std.sync.Channel<Wire>, stop: std.tasks.CancelToken, said: |std.bytes.Bytes| -> ()) -> End
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let raw = RawExec { attach_stdin: true, attach_stdout: true, attach_stderr: true, tty: true, env: ["TERM=xterm-256color", "COLORTERM=truecolor", "HEMODOCK_SHELL=${w.mark}"], cmd: ["sh", "-c", FIND_SHELL.clone()] }
+    let exec = new_exec(places, w.id, raw, stop)?
+    let fd = dial(places)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let first = begin(fd, exec, stop)?
+    // Not every Docker can be told the size any sooner.
+    fit(places, exec, w.rows, w.columns, stop)
+    if first.len() > 0 { said(first) }
+    let is_hung_up = scope {
+        let done = std.tasks.scope_token()
+        let writer = fork {
+            let hung_up = write_all(places, exec, w.shell, fd, inbox, done)
+            if hung_up { done.cancel() }
+            hung_up
+        }
+        read_all(fd, done, said)
+        // Whoever waits for something to type can stop.
+        let _ = inbox.send(Wire { shell: w.shell, talk: .Over })
+        std.tasks.Task.join_ok(move writer)
+    }
+    if is_hung_up { return .HungUp }
+    let about = whole(places, "/exec/${exec}/json", "the shell", stop)?
+    .Left { code: ((try std.json.decode<RawEnd>(about)).ok() ?? RawEnd {}).exit_code ?? 0 }
+}
+
+/// Finds the shell with this mark and tells it that its screen is gone, as any terminal does. It then ends, together with
+/// the program in front. Docker leaves them running otherwise.
+priv const HANG_UP: str = "for e in /proc/[0-9]*/environ; do
+grep -qF \"$$1\" \"$$e\" 2>/dev/null || continue
+p=$${e#/proc/}
+p=$${p%/environ}
+read -r all < \"/proc/$$p/stat\" || continue
+set -- \"$$1\" $${all##*) }
+[ \"$$5\" = \"$$p\" ] && kill -HUP \"$$p\"
+done"
+
+/// Ends the shell in container `id` that was started with `mark`. It's fine when it has ended already.
+pub fn hang_up(places: Vec<str>, id: str, mark: str, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let raw = RawExec { attach_stdin: false, attach_stdout: false, attach_stderr: false, tty: false, env: [], cmd: ["sh", "-c", HANG_UP.clone(), "sh", mark.clone()] }
+    let exec = new_exec(places, id, raw, stop)?
+    let (status, body) = ask(places, http.ClientRequest.post("http://docker/exec/${exec}/start").with_json_body("{\"Detach\":true}"), QUICK_MS, stop)?
+    if status > 299 { fail refusal(status, body) }
+}
+
+/// Starting a program doesn't take longer than this.
+priv const QUICK_MS: u64 = 10_000
+
+/// Tells Docker what to run in container `id`, and returns its name for that.
+priv fn new_exec(places: Vec<str>, id: str, raw: RawExec, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let (status, body) = ask(places, http.ClientRequest.post("http://docker/containers/${id}/exec").with_json(raw), QUICK_MS, stop)?
+    if status != 201 { fail refusal(status, body) }
+    let name = ((try std.json.decode<RawId>(std.text.from_utf8_lossy(body))).ok() ?? RawId {}).id.clone()
+    // It becomes a part of the next addresses.
+    if !is_plain(name) { fail Trouble.Unreadable { what: "the shell" } }
+    name
+}
+
+/// Tells the program how large its screen is. That it doesn't work isn't worth more than a wrong size.
+priv fn fit(places: Vec<str>, exec: str, rows: u64, columns: u64, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let _ = (try ask(places, http.ClientRequest.post("http://docker/exec/${exec}/resize?h=${rows}&w=${columns}"), QUICK_MS, stop)).ok()
+}
+
+/// Starts the program on this connection, which from then on only carries what's typed and said. Returns what it said already.
+priv fn begin(fd: std.os.Fd, exec: str, stop: std.tasks.CancelToken) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let body = "{\"Detach\":false,\"Tty\":true}"
+    let until = std.sys.Clock.now() + QUICK_MS * 1_000_000
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.send(fd, "POST /exec/${exec}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    } catch { e => fail Trouble.Lost { detail: std.text.show(e) }, }
+    let got = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let seen = std.text.from_utf8_lossy(got.view_of())
+        if end_of_head(got) is .Some(end) {
+            let status = status_of(seen)
+            // Older ones say 200 and carry on all the same.
+            if status == 101 || status == 200 {
+                got.consume(end)
+                return got
+            }
+            // What Docker has to say about it comes along with the head, as good as always.
+            fail refusal(status, got.view_of()[end..got.len()].to_vec())
+        }
+        if got.len() > MOUTHFUL { fail Trouble.Unreadable { what: "the shell" } }
+        let now = std.sys.Clock.now()
+        if now >= until || stop.is_cancelled() { fail Trouble.Lost { detail: "no answer" } }
+        let heard = try { hear(fd, mut got, .Some(until - now), stop)? } catch { e => fail Trouble.Lost { detail: std.text.show(e) }, }
+        if heard is .Nothing { fail Trouble.Lost { detail: "hung up" } }
+    }
+}
+
+/// Where the empty line after the head ends.
+priv fn end_of_head(got: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = 3
+    while i < got.len() {
+        if got.byte(i) == 10 && got.byte(i - 1) == 13 && got.byte(i - 2) == 10 && got.byte(i - 3) == 13 { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// The number in `HTTP/1.1 101 UPGRADED`, or 0.
+priv fn status_of(head: str) -> u16 {
+    if head.len() < 12 || !head.starts_with("HTTP/1.") { return 0 }
+    let n: u16 = 0
+    for i in 9..12 {
+        let c = head.byte(i)
+        if c < 48 || c > 57 { return 0 }
+        n = n * 10 + (c - 48).to_u16()
+    }
+    n
+}
+
+@derive(Copy)
+enum Heard { Something, Nothing, NotYet }
+
+/// Reads what there is onto the end of `into`, after waiting for it when there's nothing. `Nothing` means that the other side hung up, and
+/// `NotYet` that the wait was over first.
+priv fn hear(fd: std.os.Fd, mut into: std.bytes.Bytes, patience_ns: Option<u64>, stop: std.tasks.CancelToken) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    match (try std.sys.Net.recv_upto(fd, mut into, MOUTHFUL)) {
+        .Ok(0) => { return .Nothing },
+        .Ok(_) => { return .Something },
+        .Err(e) => if !(e.kind is .WouldBlock) { fail e.clone() },
+    }
+    if !stop.is_cancelled() { wait_for(fd, .Readable, patience_ns)? }
+    .NotYet
+}
+
+/// Waits until there's something to read, or room to write. It also ends when the tasks around it are told to.
+priv fn wait_for(fd: std.os.Fd, what: std.sys.InterestFlag, patience_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register(mut p, std.os.Fd.borrow(fd).raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut ready, patience_ns)?
+}
+
+/// Passes on what the shell says, until it has ended or `done` is cancelled.
+priv fn read_all(fd: std.os.Fd, done: std.tasks.CancelToken, said: |std.bytes.Bytes| -> ()) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.with_capacity(MOUTHFUL)
+    while !done.is_cancelled() {
+        got.clear()
+        // A broken connection is an end like any other.
+        let .Ok(heard) = (try hear(fd, mut got, .None, done)) else { return }
+        match heard {
+            .Something => said(got),
+            .Nothing => return,
+            .NotYet => (),
+        }
+    }
+}
+
+/// Types what comes in, until the shell is over. Returns whether `inbox` was closed instead.
+priv fn write_all(places: Vec<str>, exec: str, shell: u64, fd: std.os.Fd, inbox: std.sync.Channel<Wire>, done: std.tasks.CancelToken) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let .Ok(w) = (try inbox.recv()) else { return true }
+        if w.shell != shell { continue }
+        match w.talk {
+            .Type(bytes) => type_(fd, bytes, done),
+            .Fit { rows, columns } => fit(places, exec, rows, columns, done),
+            .Over => return false,
+            .Open(_) => (),
+        }
+    }
+}
+
+priv fn type_(fd: std.os.Fd, bytes: std.bytes.Bytes, done: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < bytes.len() && !done.is_cancelled() {
+        match (try std.sys.Net.send_from(fd, bytes, at)) {
+            .Ok(n) => at += n,
+            // The one who reads finds out what's wrong.
+            .Err(e) => if !(e.kind is .WouldBlock) || (try wait_for(fd, .Writable, .None)) is .Err(_) { return },
+        }
+    }
+}

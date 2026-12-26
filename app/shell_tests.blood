@@ -1,0 +1,46 @@
+namespace hemodock.shell_tests
+
+test "a word stays one word for a shell" {
+    assert hemodock.quote("/a/b-c_1.sock") == "/a/b-c_1.sock"
+    assert hemodock.quote("") == "''" && hemodock.quote("a b") == "'a b'" && hemodock.quote("$$(x)") == "'$$(x)'"
+    assert hemodock.quote("it's") == "'it'\\''s'"
+}
+
+test "a name makes a harmless file name" {
+    assert hemodock.file_name("shop-web-1") == "shop-web-1" && hemodock.file_name("../a b;c") == "..-a-b-c" && hemodock.file_name("") == "container"
+}
+
+test "nobody is sent to a docker command that will be gone" {
+    assert hemodock.command_text(.Install, "") == "brew install docker"
+    assert hemodock.command_text(.Install, "/private/var/folders/x/AppTranslocation/1/d/Hemodock.app/Contents/Resources/docker/docker") == "brew install docker"
+    assert hemodock.command_text(.Install, "/A b/docker") == "sudo mkdir -p /usr/local/bin && sudo ln -sf '/A b/docker' /usr/local/bin/docker"
+}
+
+/// Runs what Terminal would, with a pretend `docker` that writes down what it's asked. `answer` is how its first run ends.
+fn try_script(root: str, answer: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let folder = "${root}/it's here"
+    std.sys.Fs.make_dir_all(folder)?
+    let docker = "${root}/my docker"
+    std.sys.write_text(docker, "#!/bin/sh\necho \"$$DOCKER_HOST|$$DOCKER_CONTEXT|$$*\" >> '${root}/asked'\n${answer}\n")?
+    let file = "${folder}/web.command"
+    let o = hemodock.Opening { docker: docker.clone(), place: "/a b/docker.sock", id: "abc", name: "we$$(b)'s", file: file.clone(), folder: folder.clone() }
+    std.sys.write_text(file, hemodock.shell_script(o))?
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "chmod 700 \"$$1\" \"$$2\"; DOCKER_CONTEXT=other TERM=xterm \"$$2\"", "sh", docker, file]
+    let out = std.sys.Process.run_status(c)?
+    assert !(std.sys.Fs.exists(folder) ?? true)
+    c.args = ["-c", "cat \"$$1\"", "sh", "${root}/asked"]
+    (out.stdout.clone(), std.sys.Process.run_status(c)?.stdout.clone())
+}
+
+test "the script opens a shell in the right container, and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let root = "/tmp/hemodock-shell-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let (said, asked) = try_script("${root}/a", "exit 0")?
+        assert said.contains("A shell in we$$(b)'s. Type exit to leave it.") && !said.contains("No shell")
+        assert asked.starts_with("unix:///a b/docker.sock||exec abc sh -c :\nunix:///a b/docker.sock||exec -it abc sh -c if command -v bash")
+        let (instead, once) = try_script("${root}/b", "exit 126")?
+        assert instead.contains("No shell opened in we$$(b)'s.") && !once.contains("-it")
+    }
+}

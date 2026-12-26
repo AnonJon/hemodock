@@ -8,7 +8,9 @@ priv struct Screen {
 
 priv fn on(mut m: hemodock.Model, move msg: hemodock.Msg, move cmds: ui.Cmds<hemodock.Msg>) -> ui.Cmds<hemodock.Msg> {
     if msg is .FindKey { cmds.focus(hemodock.find_field()) }
+    let goes_there = hemodock.goes_to_shell(msg)
     m.change(msg)
+    if goes_there && m.shown_shell() is .Some(_) { cmds.focus(hemodock.shell_place()) }
     cmds
 }
 
@@ -372,6 +374,15 @@ test "without containers, it shows the steps to a first one, and each step goes 
     assert !s.says("No containers yet") && s.says("shop-web-1")
 }
 
+test "the docker command that came along is offered instead of Homebrew's" {
+    let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "yours" }, .Free) }
+    m.power.has_command = false
+    m.power.packed = "/Applications/Hemodock.app/Contents/Resources/docker/docker"
+    m.hear(hemodock.News.Containers([]))
+    let s = open(m)
+    assert s.says("Hemodock brings the docker command along") && s.says("sudo ln -sf /Applications/Hemodock.app/Contents/Resources/docker/docker /usr/local/bin/docker") && !s.says("brew")
+}
+
 test "another Docker without containers gets the plain command, and nothing about the engine" {
     let m = hemodock.Model { power: hemodock.power(hemodock.Settings { engine: "yours" }, .Free) }
     m.hear(hemodock.News.Containers([]))
@@ -512,15 +523,33 @@ test "a click on a port or on the link button opens the browser" {
     let s = open(hemodock.demo_model())
     let table = ui.Id.root().child("all").child("window").child("main").child("info 1").child("cards").child("ports").child("card")
     s.click(table.child("row 0").child("link"))
-    assert s.m.take_link() == .Some(hemodock.Link { id: "1", url: "http://localhost:8080" })
+    assert s.m.take_link() == .Some(hemodock.Link { id: "1", goal: .Page { url: "http://localhost:8080" } })
     s.click(entry("2").child("link"))
     // It opens, and the other container stays in view.
-    assert s.m.take_link() == .Some(hemodock.Link { id: "2", url: "http://localhost:8081" }) && s.m.picked == "1"
+    assert s.m.take_link() == .Some(hemodock.Link { id: "2", goal: .Page { url: "http://localhost:8081" } }) && s.m.picked == "1"
     // A database isn't a website, and nothing answers at one that's stopped.
     for id in ["3", "6"] { assert s.scene.rect_of(entry(id).child("link")) is .None }
     s.m.hear(hemodock.News.NotOpened { id: "2", why: "The browser didn't open." })
     s.look()
     assert s.says("shop-api-1, Running, The browser didn't open.")
+}
+
+test "the terminal button is there for a running container, when there's a docker command" {
+    let s = open(hemodock.demo_model())
+    assert s.says("Terminal ↗")
+    s.m.hear(hemodock.News.NotOpened { id: "1", why: "Terminal didn't open." })
+    s.look()
+    s.click(area().child("head").child("title").child("terminal"))
+    assert s.m.take_link() == .Some(hemodock.Link { id: "1", goal: .Shell { name: "shop-web-1" } }) && !s.says("Terminal didn't open.")
+    // One that's stopped has nothing to open a shell in.
+    s.click(entry("6"))
+    assert !s.says("Terminal ↗")
+    s.m.change(hemodock.Msg.OpenShell { id: "6" })
+    assert s.m.take_link() is .None
+    s.click(entry("1"))
+    s.m.power.docker = ""
+    s.look()
+    assert !s.says("Terminal ↗")
 }
 
 test "a click on a volume goes to the volumes" {
@@ -540,14 +569,14 @@ test "one that's stopped has no graphs, and one that just started is measured" {
 }
 
 test "every tab fits a small window" {
-    for tab in [hemodock.Tab.Info, .Stats, .Logs] {
+    for tab in [hemodock.Tab.Info, .Stats, .Logs, .Terminal] {
         let m = hemodock.demo_model()
         m.tab = tab
         m.width = 750.0
         m.height = 420.0
         let s = open(m)
-        let (first, last) = (s.scene.rect_of(tool("Info")) ?? ui.Rect.zero(), s.scene.rect_of(tool("Logs")) ?? ui.Rect.zero())
-        assert first.w == 58.0 && last.w == 58.0 && last.x + last.w < 750.0
+        let (first, last) = (s.scene.rect_of(tool("Info")) ?? ui.Rect.zero(), s.scene.rect_of(tool("Terminal")) ?? ui.Rect.zero())
+        assert first.w == 52.0 && last.w == 74.0 && last.x + last.w < 750.0
         if tab is .Logs { assert s.scene.rect_of(hemodock.find_field()) is .Some(r) && r.w > 120.0 && r.x + r.w <= 750.0 }
         if tab is .Info { assert s.scene.rect_of(area().child("info 1").child("cards")) is .Some(r) && r.x + r.w <= 750.0 }
     }

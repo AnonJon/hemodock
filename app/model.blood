@@ -13,8 +13,9 @@ pub enum News {
     LogEnded { job: u64, why: str }
     /// What the containers use at the moment `at_ns`.
     Uses { at_ns: u64, all: Vec<Use> }
-    /// The browser didn't open for container `id`.
+    /// The browser or Terminal didn't open for container `id`.
     NotOpened { id: str, why: str }
+    Shell { number: u64, news: ShellNews }
     /// Something that was asked for is done, or not. `why` is empty when nothing went wrong.
     Done { id: str, why: str }
     /// What's on the disk.
@@ -30,6 +31,13 @@ pub enum News {
     NoEngine
     /// `errand` is done, or not. `why` is what there is to say about it, and `is_old` that another version runs and was left alone.
     Ran { errand: Errand, why: str, is_old: bool }
+}
+
+/// What a shell in the Terminal tab does.
+pub enum ShellNews {
+    Said(std.bytes.Bytes)
+    /// It's over. `why` is empty when it ended by itself.
+    Ended { code: i64, why: str }
 }
 
 /// Work on the disk, which can take long.
@@ -66,14 +74,22 @@ pub struct Refusal {
 
 /// What the right side shows about a container.
 @derive(Copy, std.Eq, std.Show)
-pub enum Tab { Info, Stats, Logs }
+pub enum Tab { Info, Stats, Logs, Terminal }
 
-/// Something to open in the browser.
+@derive(std.Eq, std.Show)
+pub enum Goal {
+    /// A page in the browser.
+    Page { url: str }
+    /// A shell in the container called `name`, in the Mac's own Terminal.
+    Shell { name: str }
+}
+
+/// Something to open in another app.
 @derive(std.Eq, std.Show)
 pub struct Link {
-    /// The container it's from.
+    /// The container it's about.
     id: str
-    url: str
+    goal: Goal
 }
 
 /// A log to follow.
@@ -91,6 +107,16 @@ pub enum Msg {
     ShowTab { tab: Tab }
     /// Opens port `outside` of a container in the browser.
     OpenPort { id: str, outside: u16 }
+    /// Opens a shell in a container, in the Mac's own Terminal.
+    OpenShell { id: str }
+    /// Opens one in the Terminal tab, for the picked container.
+    OpenHere
+    /// A key or the mouse, for shell `number` in that tab.
+    ToShell { number: u64, event: ui.InputEvent }
+    /// The answer when it asks whether to paste.
+    AnswerPaste { goes_on: bool }
+    /// It's time for what the terminal does by itself.
+    Tick
     /// The container `by` places further in the list.
     Step { by: i64 }
     Search { query: str }
@@ -142,7 +168,21 @@ pub struct Model {
     /// The container that is shown, or empty.
     picked: str = ""
     tab: Tab = .Info
-    /// The next thing to open in the browser, until someone takes it.
+    /// The shells in the Terminal tab, which stay open while other containers are shown. `last_shell` is the number of the newest.
+    shells: Vec<Shell> = []
+    last_shell: u64 = 0
+    /// What's on its way to them, until someone takes it.
+    sent: Vec<Sent> = []
+    /// Text for the clipboard, until someone takes it.
+    copied: Option<str> = .None
+    /// Someone wants to paste what's on the clipboard.
+    wants_paste: bool = false
+    /// How wide a letter of a terminal is.
+    letter: f32 = LETTER
+    /// What time it is, and when the terminal is next up.
+    at_ns: u64 = 0
+    tick_ns: Option<u64> = .None
+    /// The next thing to open in another app, until someone takes it.
     link: Option<Link> = .None
     log: Log = Log {}
     /// The number of the job that reads it.
@@ -293,6 +333,9 @@ pub fn Model.doing_to(m: Model, id: str) -> Option<hemodock.docker.Action> {
     .Some(o.action)
 }
 
+/// A shell needs the `docker` command, and a container that isn't paused.
+pub fn Model.can_open_shell(m: Model, c: hemodock.docker.Container) -> bool { m.power.docker != "" && c.state is .Running && m.doing_to(c.id) is .None }
+
 /// What a running container uses, when that's known.
 pub fn Model.use_of(m: Model, c: hemodock.docker.Container) -> Option<Use> {
     if hemodock.docker.is_up(c.state) { m.uses.find { u => u.id == c.id } } else { .None }
@@ -314,7 +357,7 @@ priv fn Model.do_(mut m: Model, id: str, action: hemodock.docker.Action) {
 }
 
 /// Remembers what went wrong with container `id`, or that nothing did when `why` is empty.
-priv fn Model.refuse(mut m: Model, id: str, why: str) {
+pub fn Model.refuse(mut m: Model, id: str, why: str) {
     m.refusals.retain { r => r.id != id }
     if why != "" { m.refusals.push(Refusal { id: id.clone(), why: why.clone() }) }
 }
@@ -369,6 +412,7 @@ pub fn Model.hear(mut m: Model, news: News) {
             m.remember(at_ns, all)
         },
         .NotOpened { id, why } => m.refuse(id, why),
+        .Shell { number, news: said } => m.hear_shell(number, said),
         .Done { id, why } => {
             m.doing.retain { o => o.id != id }
             m.refuse(id, why)
@@ -408,6 +452,16 @@ pub fn Model.hear(mut m: Model, news: News) {
 }
 
 pub fn Model.change(mut m: Model, msg: Msg) {
+    // Whatever it showed was seen by now.
+    if m.shown_shell() is .Some(at) { m.shells[at].pane.mark_presented() }
+    m.follow(msg)
+    m.settle()
+}
+
+/// Shows the shell of the picked container. Its first one opens by itself.
+priv fn Model.show_shell(mut m: Model) { if m.tab is .Terminal && m.shell_at(m.picked) is .None { m.open_shell() } }
+
+priv fn Model.follow(mut m: Model, msg: Msg) {
     match msg {
         .News => (),
         // Only a log can be searched.
@@ -421,13 +475,27 @@ pub fn Model.change(mut m: Model, msg: Msg) {
             m.is_on_disk = false
             m.is_on_engine = false
             m.pick(id)
+            m.show_shell()
         },
-        .ShowTab { tab } => m.tab = tab,
+        .ShowTab { tab } => {
+            m.tab = tab
+            m.show_shell()
+        },
+        .OpenHere => m.open_shell(),
+        .ToShell { number, event } => m.touch(number, event),
+        .AnswerPaste { goes_on } => m.answer_paste(goes_on),
+        .Tick => m.tick(),
         .OpenPort { id, outside } => {
             let .Some(c) = m.containers.find { c => c.id == id } else { return }
             let .Some(p) = c.ports.find { p => p.outside == outside && is_web(p) } else { return }
             m.refuse(id, "")
-            m.link = .Some(Link { id: id.clone(), url: url(p) })
+            m.link = .Some(Link { id: id.clone(), goal: .Page { url: url(p) } })
+        },
+        .OpenShell { id } => {
+            let .Some(c) = m.containers.find { c => c.id == id } else { return }
+            if !m.can_open_shell(c) { return }
+            m.refuse(id, "")
+            m.link = .Some(Link { id: id.clone(), goal: .Shell { name: c.name.clone() } })
         },
         .ShowDisk { kind } => {
             m.is_on_disk = true

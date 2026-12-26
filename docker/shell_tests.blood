@@ -1,0 +1,161 @@
+/// These open a shell in a pretend Docker on a real socket, never in the one on this computer.
+namespace hemodock.docker.shell_tests
+
+priv const UPGRADED: str = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+
+/// The whole of the next request.
+priv fn request(c: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(at) {
+            let head = text[0..at]
+            let long = if head.contains("{") { 0u64 } else { length(head) }
+            if text.len() >= at + 4 + long { return text }
+        }
+        if std.sys.Net.recv_upto(c, mut got, 4096)? == 0 { return text }
+    }
+}
+
+priv fn length(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        if line.starts_with("Content-Length: ") || line.starts_with("content-length: ") { return std.text.parse_u64(line[16..line.len()]) ?? 0 }
+    }
+    0
+}
+
+priv fn json(status: str, body: str) -> str { "HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\n\r\n${body}" }
+
+/// A Docker with one container and a shell that repeats what's typed, says `bye` to a `q` and ends. `begins` is how it answers when the
+/// shell starts. Returns what it was asked and what was typed, once `times` requests were answered.
+priv fn pretend(listener: std.os.Fd, begins: str, times: u64) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let asked: Vec<str> = []
+    while asked.len() < times {
+        let c = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let text = request(c)?
+        let line = text[0..text.find(" HTTP") ?? 0].clone()
+        let is_shell = line.contains("/exec/") && line.ends_with("/start") && !text.contains("\"Detach\":true")
+        let body = text[(text.find("\r\n\r\n") ?? 0) + 4..text.len()].clone()
+        asked.push(if line.ends_with("/exec") { "${line} ${body}" } else { line.clone() })
+        let answer = if is_shell { "" } else if line.ends_with("/exec") { json("201 Created", "{\"Id\":\"e1\"}") } else if line.ends_with("/json") { json("200 OK", "{\"ExitCode\":3}") } else { json("200 OK", "") }
+        std.sys.Net.send(c, if is_shell { begins } else { answer })?
+        if is_shell && begins.starts_with("HTTP/1.1 101") {
+            // Its size comes before anything is typed.
+            let next = std.sys.Unix.accept(listener)?
+            defer { std.sys.Net.close(move next) ?? () }
+            let sized = request(next)?
+            asked.push(sized[0..sized.find(" HTTP") ?? 0].clone())
+            std.sys.Net.send(next, json("200 OK", ""))?
+            asked.push(echo(c))
+        }
+    }
+    asked
+}
+
+/// Returns what was typed.
+priv fn echo(c: std.os.Fd) -> str needs { std.sys.Net } {
+    let typed = std.bytes.Bytes.new()
+    loop {
+        let from = typed.len()
+        if (std.sys.Net.recv_upto(c, mut typed, 65536) ?? 0) == 0 { break }
+        let new = std.text.from_utf8_lossy(typed.view_of()[from..typed.len()])
+        std.sys.Net.send(c, new) ?? ()
+        if new.contains("q") {
+            std.sys.Net.send(c, "bye") ?? ()
+            break
+        }
+    }
+    std.text.from_utf8_lossy(typed.view_of())
+}
+
+priv fn wanted() -> hemodock.docker.Wanted { hemodock.docker.Wanted { shell: 7, id: "abc", mark: "m1", rows: 24, columns: 80 } }
+
+priv fn bytes(text: str) -> hemodock.docker.Talk {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    hemodock.docker.Talk.Type(move b)
+}
+
+/// Talks to a pretend Docker. Unless it `stays`, the window closes after `wires`. Returns what the shell said and how it ended, and what Docker was asked.
+priv fn talked(begins: str, times: u64, stays: bool, move wires: Vec<hemodock.docker.Wire>) -> (str, str, Vec<str>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = "/tmp/hemodock-shell-${std.sys.Clock.now()}.sock"
+    let listener = std.sys.Unix.listen(path, 8)?
+    defer {
+        std.sys.Net.close(move listener) ?? ()
+        std.sys.Fs.remove(path) ?? ()
+    }
+    let inbox = std.sync.Channel.new<hemodock.docker.Wire>(0)
+    defer std.sync.Channel.release(move inbox)
+    for w in move wires { let _ = inbox.send(move w) }
+    if !stays { inbox.close() }
+    scope {
+        let docker = fork { pretend(listener, begins, times) ?? [] }
+        let said = ""
+        let ended = try {
+            std.text.show(hemodock.docker.talk([path.clone()], wanted(), inbox, std.tasks.scope_token()) { b => said.push(std.text.from_utf8_lossy(b.view_of())) }?)
+        } catch { e => hemodock.docker.explain(e), }
+        (said, ended, std.tasks.Task.join_ok(move docker))
+    }
+}
+
+test "what's typed reaches the shell, and what it says comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, ended, asked) = talked("${UPGRADED}/ # ", 6, true, [
+            // Meant for a shell that's gone.
+            hemodock.docker.Wire { shell: 6, talk: bytes("rm x\r") },
+            hemodock.docker.Wire { shell: 7, talk: bytes("ls\r") },
+            hemodock.docker.Wire { shell: 7, talk: bytes("q") },
+            hemodock.docker.Wire { shell: 7, talk: .Fit { rows: 40, columns: 120 } },
+        ])?
+        assert said.starts_with("/ # ls\r") && said.ends_with("bye") && ended.contains("Left") && ended.contains("3")
+        assert asked[0].starts_with("POST /containers/abc/exec {") && asked[0].contains("\"Tty\":true") && asked[0].contains("HEMODOCK_SHELL=m1") && asked[0].contains("exec bash")
+        assert asked[1..6] == ["POST /exec/e1/start", "POST /exec/e1/resize?h=24&w=80", "ls\rq", "POST /exec/e1/resize?h=40&w=120", "GET /exec/e1/json"]
+    }
+}
+
+test "a lot can be pasted at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = ""
+        for _ in 0..100_000 { long.push("0123456789") }
+        let (said, _, asked) = talked(UPGRADED, 5, true, [hemodock.docker.Wire { shell: 7, talk: bytes(long) }, hemodock.docker.Wire { shell: 7, talk: bytes("q") }])?
+        assert said == "${long}qbye" && asked[3] == "${long}q"
+    }
+}
+
+test "closing the window leaves it at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let began = std.sys.Clock.now()
+        let (_, ended, asked) = talked(UPGRADED, 4, false, [hemodock.docker.Wire { shell: 7, talk: bytes("ls") }])?
+        assert ended.contains("HungUp") && asked[3] == "ls" && std.sys.Clock.now() - began < 3_000_000_000
+    }
+}
+
+test "Docker's reason not to start one is passed on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, ended, _) = talked(json("409 Conflict", "{\"message\":\"it is paused\"}"), 2, true, [])?
+        assert said == "" && ended == "Docker says: it is paused (409)"
+        let (_, odd, _) = talked("what?\r\n\r\n", 2, true, [])?
+        assert odd.starts_with("Docker says: no")
+        let (_, gone, _) = talked("", 2, true, [])?
+        assert gone == "Lost the connection to Docker."
+    }
+}
+
+test "the shell with the mark is told that its screen is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "/tmp/hemodock-shell-${std.sys.Clock.now()}.sock"
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer {
+            std.sys.Net.close(move listener) ?? ()
+            std.sys.Fs.remove(path) ?? ()
+        }
+        scope {
+            let docker = fork { pretend(listener, "", 2) ?? [] }
+            assert (try hemodock.docker.hang_up([path.clone()], "abc", "m1", std.tasks.scope_token())) is .Ok(_)
+            let asked = std.tasks.Task.join_ok(move docker)
+            assert asked[0].contains("kill -HUP") && asked[0].contains("\"sh\",\"m1\"]") && asked[1] == "POST /exec/e1/start"
+        }
+    }
+}

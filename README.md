@@ -1,12 +1,12 @@
 # Hemodock
 
-**Docker for your Mac, 16 times smaller than Docker Desktop and over 15 times faster at copying data.** It's free
+**Docker for your Mac, 13 times smaller than Docker Desktop and over 15 times faster at copying data.** It's free
 and open source, also at work, and needs no account. Written in [Blood](https://blood-lang.org).
 
 | | Hemodock | Docker Desktop | |
 |---|---|---|---|
-| Size on your Mac | **136 MB** | 2.2 GB | 16 times smaller |
-| Download | **94 MB** | 577 MB | 6 times smaller |
+| Size on your Mac | **171 MB** | 2.2 GB | 13 times smaller |
+| Download | **105 MB** | 577 MB | 5.5 times smaller |
 | Memory when nothing runs, asleep | **87 MB** | 560 MB | 6 times less |
 | Memory when nothing runs, awake | **0.6 GB** | 1.3 GB | half |
 | Copy from a container to the Mac | **4,880 MB/s** | 214 MB/s | 23 times faster |
@@ -31,8 +31,8 @@ On a Mac with an Apple chip (M1 or newer) and macOS 15 or newer, paste this in a
 curl -fsSL https://raw.githubusercontent.com/AnonJon/hemodock/main/install.sh | sh
 ```
 
-It downloads 94 MB, checks it and puts Hemodock in Applications, without asking for your password.
-It takes up 136 MB there. Run it again to update.
+It downloads 105 MB, checks it and puts Hemodock in Applications, without asking for your password.
+It takes up 171 MB there. Run it again to update.
 
 ## Which Docker
 
@@ -52,7 +52,10 @@ tried. Hemodock never starts it, stops it or changes its settings.
 
 Whichever you choose, the `docker` command goes on using the Docker that it used before. When you
 press “Connect”, it also knows Hemodock's engine by name: `docker --context hemodock ps`.
-Hemodock doesn't bring that command itself.
+
+**The `docker` command** comes along too, straight from Docker's own site. If your Mac has none yet, Hemodock
+shows the line that makes it work in every terminal. It doesn't have `docker compose` and `docker buildx`, which
+Docker offers separately.
 
 In Hemodock's engine, a container's port is only open to this Mac. That's safer than Docker's own habit,
 which is to open it to the whole network. To let your phone or another computer in, ask for it:
@@ -64,7 +67,8 @@ work and large downloads from your containers are slower. Everything else should
 tried that yet.
 
 To remove Hemodock, stop its engine under Engine, quit it, and delete it from Applications. What its
-containers, images and volumes hold goes when you delete `~/Library/Application Support/Hemodock`.
+containers, images and volumes hold goes when you delete `~/Library/Application Support/Hemodock`. If you
+use its `docker` command in every terminal, that ends too: `sudo rm /usr/local/bin/docker` takes away what's left.
 
 The app isn't signed with an Apple developer account. If you download the zip with a browser instead,
 macOS blocks it until you allow it in System Settings, under Privacy & Security.
@@ -78,6 +82,10 @@ macOS blocks it until you allow it in System Settings, under Privacy & Security.
 - Deletes stopped ones, or a whole stopped project, after asking. It never deletes a running one, and leaves its image and volumes.
 - Shows what a container is on its Info tab: its image, its addresses, its ports, and its volumes and
   folders. A click on a port, or on the link button in the list, opens it in the browser.
+- Opens a shell in a running container on its Terminal tab, with colors, the mouse, and programs that fill the screen, such
+  as `vim` and `top`. It stays open while you look at other containers, up to 8 at once, and ends when you close Hemodock. Some
+  containers come without a shell, and then it says so.
+- Opens one in your Mac's own Terminal too, with the Terminal ↗ button.
 - Shows how much processor time and memory each one uses, every 2 seconds or so. 100% is one processor
   kept busy. The Stats tab has graphs of the last 5 minutes, or since Hemodock opened.
 - Shows what fills the disk, with a page each for images, volumes and the build cache. It deletes only what you pick, after
@@ -91,6 +99,7 @@ macOS blocks it until you allow it in System Settings, under Privacy & Security.
 | Key | |
 | --- | --- |
 | ⌘F | go to the log and search it |
+| ⌘C, ⌘V, ⌘F | in a shell: copy, paste and search it. All keys without ⌘ go to the shell |
 | ⌃⌘S | make the menu small, or wide again |
 | Esc | close the question or the open line, clear the search, or pick nothing |
 | ↑ ↓ | previous or next container |
@@ -140,16 +149,17 @@ one. That only works for a Docker on this computer (`unix://...`).
 
 ## Work on it
 
-`docker` talks to Docker and knows nothing about windows. Only [`act.blood`](docker/act.blood) in it changes
-anything. `app` is the window. [`engine`](engine) is the small Linux with Docker in it, and is built and
+`docker` talks to Docker and knows nothing about windows. Only [`act.blood`](docker/act.blood) and
+[`shell.blood`](docker/shell.blood) in it change anything. `app` is the window. The terminal in it is Blood's own, `ui.terminal`. [`engine`](engine) is the small Linux with Docker in it, and is built and
 tested on its own. The tests use a pretend Docker, never yours:
 
 ```sh
 blood test --release
 ```
 
-`mac/bundle.sh` packs the app with its engine, which has to be built before, and `python3
-mac/install_test.py` then tries `install.sh` on it, in a temporary folder. `python3
+`mac/bundle.sh` packs the app with its engine, which has to be built before, and with the `docker` command, which
+`mac/docker.sh` downloads and checks. After that, `python3
+mac/install_test.py` tries `install.sh` on it, in a temporary folder. `python3
 mac/engine_test.py` tries the app itself with its engine: it opens the window a few times, for some
 seconds each.
 
@@ -167,9 +177,9 @@ differences lightly.
 - **Memory:** both with their window open. Of Hemodock's 87 MB asleep, 77 MB are the window. Docker Desktop's memory and
   its time after sleep are from single measurements.
 - **Not compared yet:** files in the Mac's folders, Intel containers and battery use.
-- **What Docker Desktop has and Hemodock doesn't:** Kubernetes, extensions, a terminal in the window, support
+- **What Docker Desktop has and Hemodock doesn't:** Kubernetes, extensions, support
   for companies, and versions for Windows and Linux, for example.
 
 ## License
 
-MIT
+MIT. The `docker` command in the app is Docker's, under the Apache License 2.0, with its license next to it.

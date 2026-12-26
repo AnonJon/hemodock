@@ -20,6 +20,7 @@ priv fn made_up(id: str, name: str, image: str, state: hemodock.docker.State, st
 
 pub fn demo_model() -> Model {
     let m = Model { power: power(Settings { engine: "ours" }, .Free) }
+    m.power.docker = "docker"
     demo_run(mut m, .Start)
     m.hear(News.Containers([
         made_up("1", "shop-web-1", "shop/web:2.4", .Running, "Up 3 days", "shop", [8080]),
@@ -110,6 +111,23 @@ pub fn demo_clean(mut m: Model, chore: Chore) {
             if m.take_chore() is .Some(again) { demo_clean(mut m, again) }
         },
     }
+}
+
+/// A made-up shell, which only repeats what's typed.
+pub fn demo_shell(mut m: Model, w: hemodock.docker.Wire) {
+    let prompt = "\u{1b}[1;32mroot@${if m.container() is .Some(c) { c.name.clone() } else { "" }}\u{1b}[0m:\u{1b}[1;34m/app\u{1b}[0m# "
+    let says = match w.talk {
+        .Open(_) => "${prompt}ls --color\r\n\u{1b}[1;34mnode_modules\u{1b}[0m  \u{1b}[1;34mpublic\u{1b}[0m  \u{1b}[1;34msrc\u{1b}[0m  README.md  package.json  \u{1b}[1;32mstart.sh\u{1b}[0m\r\n${prompt}",
+        .Type(bytes) => {
+            let typed = std.text.from_utf8_lossy(bytes.view_of())
+            if typed == "\r" { "\r\nThis shell is made up, so nothing runs here.\r\n${prompt}" } else if typed.byte(0) < 32 || typed == "\u{7f}" { "" } else { typed }
+        },
+        _ => "",
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(says)
+    m.hear(News.Shell { number: w.shell, news: .Said(move b) })
+    m.change(Msg.News)
 }
 
 /// A log for one of them.

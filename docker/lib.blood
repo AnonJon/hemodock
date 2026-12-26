@@ -1,7 +1,7 @@
 /// Talks to Docker over its socket, a file on this computer.
 ///
 /// Nothing in this file can change a container: every request comes from `request`, which only makes `GET`s. The ones that
-/// do change something are in `act.blood`.
+/// do change something are in `act.blood` and `shell.blood`.
 namespace hemodock.docker
 
 /// Why something didn't work.

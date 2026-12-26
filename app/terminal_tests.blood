@@ -1,0 +1,262 @@
+/// These use the Terminal tab as a person would, without a window or a Docker.
+namespace hemodock.terminal_tests
+
+priv struct Screen {
+    scene: ui.Scene<hemodock.Msg>
+    m: hemodock.Model
+}
+
+priv fn on(mut m: hemodock.Model, move msg: hemodock.Msg, move cmds: ui.Cmds<hemodock.Msg>) -> ui.Cmds<hemodock.Msg> {
+    let goes_there = hemodock.goes_to_shell(msg)
+    m.at_ns += 1_000_000
+    m.change(msg)
+    if goes_there && m.shown_shell() is .Some(_) { cmds.focus(hemodock.shell_place()) }
+    cmds
+}
+
+/// The Terminal tab of the first container, with a shell that has said `/ # `.
+priv fn open() -> Screen {
+    let m = hemodock.demo_model()
+    m.at_ns = 1_000_000_000
+    let s = Screen { scene: ui.Scene.open<hemodock.Msg>(256, m.width, m.height), m: move m }
+    s.scene.prefer(.Instant)
+    s.m.change(hemodock.Msg.Resize { width: 1200.0, height: 700.0 })
+    s.look()
+    s.click(ui.Id.root().child("all").child("window").child("main").child("head").child("tools").child("tabs").child("Terminal"))
+    s.hears(1, "/ # ")
+    s
+}
+
+priv fn Screen.look(mut s: Screen) {
+    let shell = ui.FakeShell {}
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.m, mut shell, ui.OutlineText {}, hemodock.draw)
+}
+
+priv fn Screen.do_(mut s: Screen, what: ui.Input) {
+    s.scene.input_with(mut s.m, what, hemodock.draw, on)
+    s.look()
+}
+
+priv fn Screen.click(mut s: Screen, id: ui.Id) {
+    let r = s.scene.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0
+    s.press(r.x + 3.0, r.y + r.h / 2.0)
+    s.do_(.Up { x: r.x + 3.0, y: r.y + r.h / 2.0 })
+}
+
+priv fn Screen.press(mut s: Screen, x: f32, y: f32) {
+    s.do_(.Move { x, y })
+    s.do_(.Down { x, y })
+}
+
+priv fn entry(id: str) -> ui.Id { ui.Id.root().child("all").child("window").child("list").child("rows").child(id) }
+
+/// Shell `number` says something.
+priv fn Screen.hears(mut s: Screen, number: u64, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    s.m.hear(hemodock.News.Shell { number, news: .Said(move b) })
+    s.m.change(.News)
+    s.look()
+}
+
+priv fn Screen.ends(mut s: Screen, number: u64, code: i64, why: str) {
+    s.m.hear(hemodock.News.Shell { number, news: .Ended { code, why: why.clone() } })
+    s.m.change(.News)
+    s.look()
+}
+
+priv fn Screen.says(s: Screen, words: str) -> bool { std.text.from_utf8_lossy(s.scene.a11y.curr.bytes).contains(words) }
+
+/// The lines on the screen of the shell that's shown.
+priv fn Screen.shows(s: Screen, words: str) -> bool {
+    let .Some(at) = s.m.shown_shell() else { return false }
+    let text = ""
+    for row in s.m.shells[at].pane.snap.rows {
+        for run in row.runs { text.push(run.text) }
+        text.push("\n")
+    }
+    text.contains(words)
+}
+
+/// What went to the shells, one after another, as text.
+priv fn Screen.sent(mut s: Screen) -> str {
+    let out = ""
+    while s.m.take_sent() is .Some(x) {
+        out.push(match x.wire.talk {
+            .Open(w) => "[open ${w.id} as ${w.shell} at ${x.hand}: ${w.rows}x${w.columns}]",
+            .Type(b) => std.text.from_utf8_lossy(b.view_of()),
+            .Fit { rows, columns } => "[fit ${rows}x${columns}]",
+            .Over => "[over]",
+        })
+    }
+    out
+}
+
+priv fn Screen.key(mut s: Screen, key: ui.KeyIn, mods: ui.Mods) { s.do_(.Key { key, mods }) }
+
+test "the tab opens a shell, and all keys go there" {
+    let s = open()
+    assert s.sent() == "[open 1 as 1 at 0: 33x90]" && s.shows("/ #")
+    s.do_(.Commit { text: "ls é" })
+    for k in [ui.KeyIn.Enter, .Tab, .Escape, .Backspace, .Up, .Down, .Left, .Home, .PageUp, .Space, .Delete, .F { n: 5 }] { s.key(k, ui.Mods {}) }
+    assert s.sent() == "ls é\r\t\u{1b}\u{7f}\u{1b}[A\u{1b}[B\u{1b}[D\u{1b}[H\u{1b}[5~ \u{1b}[3~\u{1b}[15~"
+    for ch in [99u32, 100, 122] { s.key(.Char { ch }, ui.Mods { ctrl: true }) }
+    assert s.sent() == "\u{3}\u{4}\u{1a}"
+    // The arrows and Escape are shortcuts of the window too.
+    assert s.m.picked == "1" && s.m.tab is .Terminal
+    s.key(.Char { ch: 115 }, ui.Mods { cmd: true, ctrl: true })
+    assert s.m.has_small_menu && !s.sent().contains("\u{13}")
+}
+
+test "it asks the shell what it needs to know, and a shell asks back" {
+    let s = open()
+    let _ = s.sent()
+    // Where's the cursor?
+    s.hears(1, "\u{1b}[6n")
+    assert s.sent() == "\u{1b}[1;5R"
+}
+
+test "a shell goes on while another container is shown" {
+    let s = open()
+    s.click(entry("3"))
+    s.hears(2, "db> ")
+    assert s.sent().ends_with("[open 3 as 2 at 1: 33x90]") && s.shows("db>")
+    s.hears(1, "still here")
+    assert !s.shows("still here")
+    s.click(entry("1"))
+    assert s.shows("still here") && s.sent() == "" && s.m.shells.len() == 2
+}
+
+test "walking through the list opens nothing by itself" {
+    let s = open()
+    let _ = s.sent()
+    while s.m.picked != "4" { s.m.change(.Step { by: -1 }) }
+    s.look()
+    assert s.sent() == "" && s.says("No shell is open here")
+    s.click(ui.Id.root().child("all").child("window").child("main").child("no_shell").child("open"))
+    assert s.sent().contains("[open 4 as 2")
+}
+
+test "one that isn't running says what to do" {
+    let s = open()
+    let _ = s.sent()
+    s.click(entry("5"))
+    assert s.says("Resume it to open a shell in it.")
+    s.click(entry("6"))
+    assert s.says("Start it to open a shell in it.") && !s.says("Open a shell") && s.sent() == ""
+}
+
+test "one that has ended says so, and Enter opens the next" {
+    let s = open()
+    s.ends(1, 0, "")
+    let _ = s.sent()
+    assert s.says("This shell has ended.") && s.shows("/ #") && s.m.open_shells().len() == 0
+    s.do_(.Commit { text: "x" })
+    assert s.sent() == ""
+    s.key(.Enter, ui.Mods {})
+    assert s.sent().starts_with("[open 1 as 2 at 0") && !s.says("This shell has ended.")
+    // Nothing was typed yet, and the program can't be found.
+    s.ends(2, 127, "")
+    assert s.says("No shell opened. Some containers come without one.")
+    s.key(.Enter, ui.Mods {})
+    s.ends(3, 0, "Docker says: it is paused (409)")
+    assert s.says("it is paused")
+}
+
+test "leaving after a command that isn't there is no missing shell" {
+    let s = open()
+    s.do_(.Commit { text: "nope" })
+    s.ends(1, 127, "")
+    assert s.says("This shell has ended.")
+}
+
+test "there's an end to how many can be open" {
+    let s = open()
+    for i in 2..10u64 {
+        s.m.containers.push(hemodock.docker.Container { id: "x${i}", ..s.m.containers[0] })
+        s.m.change(.Pick { id: "x${i}" })
+    }
+    assert s.m.shells.len() == hemodock.SHELLS && s.m.refusal_of("x9").contains("8 shells are open already")
+    let hands: Vec<u64> = [x.hand for x in s.m.shells]
+    assert hands == [0, 1, 2, 3, 4, 5, 6, 7]
+    // One that ended makes room.
+    s.ends(4, 0, "")
+    s.m.change(.OpenHere)
+    assert s.m.shells[s.m.shells.len() - 1].hand == 3
+}
+
+test "one that has ended goes with its container" {
+    let s = open()
+    s.ends(1, 0, "")
+    s.m.containers.retain { c => c.id != "1" }
+    s.m.change(.News)
+    assert s.m.shells.len() == 0
+}
+
+test "it follows the window's size" {
+    let s = open()
+    let _ = s.sent()
+    s.m.change(.Resize { width: 1000.0, height: 500.0 })
+    // Only once it's been the same for a moment.
+    assert s.sent() == "" && s.m.next_tick() is .Some(_)
+    s.m.at_ns += 100_000_000
+    s.m.change(.Tick)
+    assert s.sent() == "[fit 21x62]"
+}
+
+test "what's picked with the mouse is copied, and what's copied is pasted" {
+    let s = open()
+    s.hears(1, "\r\nhello world")
+    let _ = s.sent()
+    let r = s.scene.rect_of(hemodock.shell_place()) ?? ui.Rect.zero()
+    // The second line, from the first letter to the fifth.
+    let y = r.y + 4.0 + 17.0 * 1.5
+    s.press(r.x + 16.5, y)
+    s.do_(.Move { x: r.x + 16.0 + 4.6 * hemodock.LETTER, y })
+    s.do_(.Up { x: r.x + 16.0 + 4.6 * hemodock.LETTER, y })
+    s.key(.Char { ch: 99 }, ui.Mods { cmd: true })
+    assert s.m.take_copied() == .Some("hello") && s.m.take_copied() is .None
+    s.key(.Char { ch: 118 }, ui.Mods { cmd: true })
+    assert s.m.take_paste() && !s.m.take_paste()
+    s.m.paste("echo hi")
+    assert s.sent() == "echo hi"
+    // Several lines would run at once, so it asks first.
+    s.m.paste("one\ntwo")
+    s.look()
+    assert s.sent() == "" && s.says("Press Enter to paste, Esc to cancel.")
+    s.key(.Escape, ui.Mods {})
+    assert s.sent() == "" && !s.says("Press Enter to paste")
+    s.m.paste("one\ntwo")
+    s.look()
+    s.key(.Enter, ui.Mods {})
+    assert s.sent() == "one\rtwo"
+    // And then the keys go to the shell again.
+    s.key(.Enter, ui.Mods {})
+    assert s.sent() == "\r"
+}
+
+test "the wheel goes back through what was said" {
+    let s = open()
+    for i in 0..100u64 { s.hears(1, "\r\nline ${i}") }
+    assert s.shows("line 99") && !s.shows("line 40")
+    let r = s.scene.rect_of(hemodock.shell_place()) ?? ui.Rect.zero()
+    s.do_(.Wheel { x: r.x + 50.0, y: r.y + 50.0, dy: -17.0 * 40.0 })
+    assert s.m.shells[0].pane.term.viewport_offset() == 40
+    assert s.shows("line 40") && !s.shows("line 99")
+    // Typing goes back to where it lands.
+    s.do_(.Commit { text: "x" })
+    assert s.shows("line 99")
+}
+
+test "a container can't reach the clipboard, the browser or a file" {
+    let s = open()
+    let _ = s.sent()
+    for bad in ["\u{1b}]52;c;aGVsbG8=\u{7}", "\u{1b}]52;c;?\u{7}", "\u{1b}]1337;Copy=:aGVsbG8=\u{7}", "\u{1b}]8;;file:///etc/passwd\u{7}link\u{1b}]8;;\u{7}", "\u{1b}[21t"] { s.hears(1, bad) }
+    assert s.m.take_copied() is .None && !s.m.take_paste() && s.m.take_link() is .None
+    // Nothing of the Mac's goes back either.
+    assert !s.sent().contains("aGVsbG8")
+    assert hemodock.is_page("https://example.com/a?b=c") && hemodock.is_page("http://localhost:8080")
+    for bad in ["file:///etc/passwd", "ssh://x", "https://a b", "-a Calculator", "javascript:x", ""] { assert !hemodock.is_page(bad) }
+}

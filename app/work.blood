@@ -51,18 +51,90 @@ pub fn watch(places: Vec<str>, engine: str, box: std.sync.Channel<News>, bell: s
     }
 }
 
-/// Opens links in the browser as they come. Returns when `links` is closed, or `stop` is cancelled.
-pub fn open_links(links: std.sync.Channel<Link>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+/// Opens pages in the browser and shells in Terminal as they come. Returns when `links` is closed, or `stop` is cancelled. `docker` is the
+/// `docker` command to use.
+pub fn open_links(places: Vec<str>, docker: str, links: std.sync.Channel<Link>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     while (try links.recv()) is .Ok(link) {
         if stop.is_cancelled() { return }
-        let c = std.sys.command("/usr/bin/open")
-        c.args = [link.url.clone()]
-        c.timeout_ns = 10_000_000_000
-        let is_open = if (try std.sys.Process.run_status(c)) is .Ok(out) { out.status is .Code(0) } else { false }
-        if !is_open { tell(box, bell, News.NotOpened { id: link.id.clone(), why: "The browser didn't open ${link.url}." }) }
+        let why = match link.goal {
+            .Page { url } => if runs("/usr/bin/open", [url.clone()]) { "" } else { "The browser didn't open ${url}." },
+            .Shell { name } => open_shell(places, docker, link.id, name, stop),
+        }
+        if why != "" { tell(box, bell, News.NotOpened { id: link.id.clone(), why }) }
     }
 }
+
+/// Opens a shell in container `id` in Terminal, or in whatever app the user opens such files with. Returns what went wrong.
+priv fn open_shell(places: Vec<str>, docker: str, id: str, name: str, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let from = try { hemodock.docker.source(places, stop)? } catch { e => return hemodock.docker.explain(e), }
+    // Its own folder, so that no two of them ever get in each other's way. This one is only the user's.
+    let folder = "${temporary()}/hemodock-${std.sys.Clock.now()}"
+    let file = "${folder}/${file_name(name)}.command"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(file, shell_script(Opening { docker: docker.clone(), place: from.place.clone(), id: id.clone(), name: name.clone(), file: file.clone(), folder: folder.clone() }))?
+    } catch { e => return "Terminal couldn't be opened: ${std.text.show(e)}", }
+    if runs("/bin/chmod", ["700", file.clone()]) && runs("/usr/bin/open", [file]) { "" } else { "Terminal didn't open." }
+}
+
+/// The folder for the user's own temporary files.
+priv fn temporary() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/getconf")
+    c.args = ["DARWIN_USER_TEMP_DIR"]
+    c.timeout_ns = 10_000_000_000
+    let said = if (try std.sys.Process.run_status(c)) is .Ok(out) { out.stdout.trim().clone() } else { "" }
+    if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
+}
+
+/// Runs a program and waits for it. Returns whether all went well.
+priv fn runs(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = 10_000_000_000
+    if (try std.sys.Process.run_status(c)) is .Ok(out) { out.status is .Code(0) } else { false }
+}
+
+/// Runs the shells of the Terminal tab, each with its own one of `inboxes`. Returns when those are closed, and leaves the shells running.
+pub fn run_shells(places: Vec<str>, inboxes: Vec<std.sync.Channel<hemodock.docker.Wire>>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..inboxes.len() { all.push(fork { run_shell(places, inboxes[i], box, bell, stop) }) }
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs one shell after another.
+priv fn run_shell(places: Vec<str>, inbox: std.sync.Channel<hemodock.docker.Wire>, box: std.sync.Channel<News>, bell: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while (try inbox.recv()) is .Ok(w) {
+        // Whatever else is left was for one that has ended.
+        let .Open(wanted) = w.talk else { continue }
+        let news = try {
+            let end = hemodock.docker.talk(places, wanted, inbox, stop) { bytes => tell(box, bell, News.Shell { number: wanted.shell, news: .Said(bytes.clone()) }) }?
+            let .Left { code } = end else { return }
+            ShellNews.Ended { code, why: "" }
+        } catch { e => ShellNews.Ended { code: 0, why: hemodock.docker.explain(e) }, }
+        tell(box, bell, News.Shell { number: wanted.shell, news: move news })
+    }
+}
+
+/// Ends `all`, for the window that showed them is gone. Gives up when Docker takes too long.
+pub fn hang_up(places: Vec<str>, all: Vec<Shell>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if all.len() == 0 { return }
+    scope {
+        let stop = std.tasks.scope_token()
+        let clock = fork { if !stop.wait_timeout(HANG_UP_NS) { stop.cancel() } }
+        for s in all { let _ = (try hemodock.docker.hang_up(places, s.id, s.mark, stop)).ok() }
+        stop.cancel()
+        std.tasks.Task.join_ok(move clock)
+    }
+}
+
+/// How long the window waits for its shells to end.
+priv const HANG_UP_NS: u64 = 3_000_000_000
 
 /// How many containers can be started or stopped at the same time. Stopping one can take 10 seconds, or more.
 priv const HANDS: u64 = 4
@@ -199,7 +271,7 @@ pub fn tend(h: Home, docker: str, errands: std.sync.Channel<Errand>, box: std.sy
                 if why == "" { start_engine(h) } else { (why, false) }
             },
             .MakeContext => (try { make_context(docker, h.socket())? } catch { e => "That didn't work: ${std.text.show(e)}", }, false),
-            .Copy { what } => (copy(command_text(what)), false),
+            .Copy { what } => (copy(command_text(what, h.docker)), false),
         }
         tell(box, bell, News.Ran { errand, why, is_old })
     }

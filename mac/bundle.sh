@@ -3,8 +3,9 @@
 #
 #   mac/bundle.sh [FOLDER]     # FOLDER is dist unless you say otherwise
 #
-# leaves Hemodock.app, Hemodock_VERSION_arm64.zip and checksums.txt there. The engine comes from ENGINE, which is engine/out
-# unless you say otherwise. With ENGINE=none the app comes without one, and only shows another Docker.
+# leaves Hemodock.app, Hemodock_VERSION_arm64.zip and checksums.txt there. The docker command comes from Docker's
+# site, and the engine from ENGINE, which is engine/out unless you say otherwise. With ENGINE=none the app has no engine, and only shows
+# another Docker.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -26,6 +27,9 @@ blood build hemodock.main --release -o "$app/Contents/MacOS/hemodock"
 said=$("$app/Contents/MacOS/hemodock" --version 2>&1)
 [ "$said" = "hemodock $version" ] || { echo "The app says \"$said\", but app/package.blood says $version." >&2; exit 1; }
 cp mac/hemodock.icns "$app/Contents/Resources/"
+mkdir "$app/Contents/Resources/docker"
+mac/docker.sh "$app/Contents/Resources/docker/docker"
+cp mac/docker/LICENSE mac/docker/NOTICE "$app/Contents/Resources/docker/"
 if [ "$engine" != none ]; then
     mkdir "$app/Contents/Resources/engine"
     for f in engine kernel start.img system.img version packages.txt; do cp "$engine/$f" "$app/Contents/Resources/engine/"; done

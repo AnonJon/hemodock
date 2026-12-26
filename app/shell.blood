@@ -1,0 +1,51 @@
+/// Writes what Terminal runs to open a shell in a container.
+namespace hemodock
+
+/// `text` as one word for a shell, whatever is in it.
+pub fn quote(text: str) -> str {
+    let is_plain = text != ""
+    for i in 0..text.len() { if !is_plain_byte(text.byte(i)) && text.byte(i) != 47 { is_plain = false } }
+    if is_plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+/// Letters, digits, and `-`, `.` and `_`.
+priv fn is_plain_byte(b: u8) -> bool { b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95 }
+
+/// A container's name as the name of a file.
+pub fn file_name(name: str) -> str {
+    let out = ""
+    for i in 0..std.num.min(60u64, name.len()) { if is_plain_byte(name.byte(i)) { out.push(name[i..i + 1]) } else { out.push("-") } }
+    if out == "" { "container" } else { out }
+}
+
+/// A shell to open.
+pub struct Opening {
+    /// The `docker` command to use.
+    docker: str
+    /// The socket of the Docker that has the container.
+    place: str
+    id: str
+    name: str
+    /// Where the script is, and the folder that's only for it.
+    file: str
+    folder: str
+}
+
+/// The script takes its own file and folder away first.
+pub fn shell_script(o: Opening) -> str {
+    let there = "${quote(o.docker)} exec"
+    "#!/bin/sh
+rm -f ${quote(o.file)}
+rmdir ${quote(o.folder)}
+unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
+export DOCKER_HOST=${quote("unix://${o.place}")}
+clear
+# The window's title.
+printf '\\033]0;%s\\007' ${quote(o.name)}
+if ${there} ${quote(o.id)} sh -c :; then
+    printf '%s\\n\\n' ${quote("A shell in ${o.name}. Type exit to leave it.")}
+    exec ${there} -it ${quote(o.id)} sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'
+fi
+printf '\\n%s\\n' ${quote("No shell opened in ${o.name}. Some containers come without one.")}
+"
+}

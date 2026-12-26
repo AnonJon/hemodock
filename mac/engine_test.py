@@ -95,6 +95,25 @@ def main():
     assert net["IPAddress"].count(".") == 3 and (m["Type"], m["Name"], m["Destination"], m["RW"]) == ("volume", "site", "/data", True), c
     assert {(q["PrivatePort"], q["PublicPort"], q["Type"]) for q in c["Ports"]} == {(80, 18310, "tcp")}, c
 
+    # The terminal button uses the docker command that's in the app.
+    docker = subprocess.run([APP / "Contents/Resources/docker/docker", "exec", "web", "sh", "-c", "echo in $(hostname | wc -c)"], capture_output=True, text=True, timeout=30,
+        env={"HOME": str(USER), "PATH": "/usr/bin:/bin", "DOCKER_HOST": f"unix://{SOCK}"})
+    assert docker.stdout.split() == ["in", "13"], docker
+    print("  the docker command that comes along gets into a container")
+
+    # How the window ends the shells of its Terminal tab. Docker leaves them running when only the connection goes.
+    script = CODE.parent.joinpath("docker/shell.blood").read_text().split('HANG_UP: str = "')[1].split('done"')[0].replace('\\"', '"').replace("$$", "$") + "done"
+    def run(cmd, tty=False, env=()): return json.loads(ask("POST", "/containers/web/exec", {"AttachStdin": tty, "AttachStdout": tty, "Tty": tty, "Env": list(env), "Cmd": cmd}))["Id"]
+    def programs(): return [q[-1] for q in json.loads(ask("GET", "/containers/web/top"))["Processes"]]
+    for mark in ("one", "two"):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10); s.connect(SOCK); body = b'{"Tty":true}'
+            s.sendall(f"POST /exec/{run(['sh'], True, ['HEMODOCK_SHELL=' + mark])}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            assert b" 101 " in s.recv(4096); s.sendall(f"vi /tmp/{mark}\r".encode()); until(lambda: f"vi /tmp/{mark}" in programs())
+    ask("POST", f"/exec/{run(['sh', '-c', script, 'sh', 'one'])}/start", {"Detach": True}); until(lambda: "vi /tmp/one" not in programs())
+    time.sleep(0.5); left = programs(); assert left.count("sh") == 1 and "vi /tmp/two" in left, left
+    print("  hanging up ends one shell and what runs in it, and no other")
+
     p.send_signal(signal.SIGKILL); p.wait(); time.sleep(1)
     assert engines() == [one] and runs("web"), "the engine went with the window"
     print("  the containers go on when the window crashes")

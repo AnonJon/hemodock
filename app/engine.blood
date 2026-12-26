@@ -34,6 +34,8 @@ pub struct Home {
     pub engine: str = ""
     /// The folder with everything that has to stay: the settings, and what containers, images and volumes hold.
     pub data: str = ""
+    /// The `docker` command that came with this Hemodock, or empty.
+    pub docker: str = ""
 }
 
 pub fn Home.socket(h: Home) -> str { "${h.data}/run/docker.sock" }
@@ -49,9 +51,11 @@ pub enum Command {
     RunYours
 }
 
-pub fn command_text(c: Command) -> str {
+/// `packed` is the `docker` command that came with this Hemodock, or empty.
+pub fn command_text(c: Command, packed: str) -> str {
     match c {
-        .Install => "brew install docker",
+        // macOS runs an app from a place that's gone later while it's still among the downloads, so nothing can point there.
+        .Install => if packed == "" || packed.contains("/AppTranslocation/") { "brew install docker" } else { "sudo mkdir -p /usr/local/bin && sudo ln -sf ${quote(packed)} /usr/local/bin/docker" },
         .RunOurs => "docker --context hemodock run -d -p 8080:80 nginx",
         .RunYours => "docker run -d -p 8080:80 nginx",
     }
@@ -93,6 +97,10 @@ pub struct Power {
     pub has_context: bool = false
     /// This Mac has the `docker` command.
     pub has_command: bool = true
+    /// The one that came with this Hemodock, or empty.
+    pub packed: str = ""
+    /// The one that Hemodock itself uses, or empty when there's none at all.
+    pub docker: str = ""
     /// The command that was copied last.
     pub copied: Option<Command> = .None
     /// How often it was started again without having been on in between.
@@ -148,12 +156,15 @@ pub fn running(n: u64) -> str { if n == 1 { "1 container" } else { "${commas(n)}
 
 // --- on the disk ---
 
-/// Where the engine and its data are. `program` is where Hemodock itself is: in the app, the engine is next to it. `user` is the user's own
+/// Where the engine, its data and the `docker` command are. `program` is where Hemodock itself is: in the app, they're next to it. `user` is the user's own
 /// folder. What's in `other` goes first, except what's empty.
 pub fn home(program: str, user: str, other: Home) -> Home needs { std.sys.Fs } {
-    let folder = if other.engine != "" { other.engine.clone() } else { "${program[0..(program.rfind("/") ?? 0)]}/../Resources/engine" }
+    let beside = program[0..(program.rfind("/") ?? 0)].clone()
+    let folder = if other.engine != "" { other.engine.clone() } else { "${beside}/../Resources/engine" }
+    // This one is shown, so it's without the dots.
+    let docker = "${beside[0..(beside.rfind("/") ?? 0)]}/Resources/docker/docker"
     let is_there = std.sys.Fs.exists("${folder}/engine") ?? false
-    Home { engine: if is_there { folder } else { "" }, data: if other.data != "" { other.data.clone() } else { "${user}/Library/Application Support/Hemodock" } }
+    Home { engine: if is_there { folder } else { "" }, data: if other.data != "" { other.data.clone() } else { "${user}/Library/Application Support/Hemodock" }, docker: if std.sys.Fs.exists(docker) ?? false { docker } else { "" } }
 }
 
 /// What was saved, or what's usual when there's nothing or it makes no sense.
@@ -182,10 +193,10 @@ pub fn has_context(folder: str, socket: str) -> bool needs { std.sys.Fs } {
     std.text.from_utf8_lossy(std.sys.Fs.read("${folder}/${CONTEXT}/meta.json") ?? []) == context_text(socket)
 }
 
-/// Whether this Mac has the `docker` command, in one of the places where it's usually put. `user` is the user's own folder.
-pub fn has_command(user: str) -> bool needs { std.sys.Fs } {
-    for at in ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "${user}/.orbstack/bin/docker", "${user}/.docker/bin/docker"] { if std.sys.Fs.exists(at) ?? false { return true } }
-    false
+/// Where this Mac has the `docker` command, of the places where it's usually put, or empty. `user` is the user's own folder.
+pub fn find_command(user: str) -> str needs { std.sys.Fs } {
+    for at in ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "${user}/.orbstack/bin/docker", "${user}/.docker/bin/docker"] { if std.sys.Fs.exists(at) ?? false { return at.clone() } }
+    ""
 }
 
 /// Tells the `docker` command about the engine at `socket`, under the name `hemodock`. Which Docker it uses doesn't change. `folder` is where the
