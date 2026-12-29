@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/anonjon/hemodock.svg)](https://bloodpkg.org/pkg/anonjon/hemodock/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
